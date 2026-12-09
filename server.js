@@ -451,6 +451,170 @@ let officialJwtCache = { token: null, expiresAtMs: 0 };
 const lastOrderByPhone = new Map(); // phone -> { orderId, createdAtMs }
 const LAST_ORDER_TTL_MS = 60 * 60 * 1000; // 60 minutes
 
+async function getRecentBookingFromIndex(
+  customerPhone
+) {
+  if (!BOOKING_INDEX_READ_ENABLED) {
+    return null;
+  }
+
+  const phone =
+    String(customerPhone || "").trim();
+
+  if (!isLikelyE164(phone)) {
+    return null;
+  }
+
+  const minimumCreatedAt =
+    new Date(
+      Date.now() - LAST_ORDER_TTL_MS
+    ).toISOString();
+
+  const supabase =
+    getSupabaseAdmin();
+
+  const {
+    data,
+    error
+  } = await supabase
+    .from("booking_index")
+    .select(
+      [
+        "order_id",
+        "pickup_lat",
+        "pickup_lon",
+        "created_at",
+        "status"
+      ].join(",")
+    )
+    .eq(
+      "customer_phone_e164",
+      phone
+    )
+    .gte(
+      "created_at",
+      minimumCreatedAt
+    )
+    .order(
+      "created_at",
+      {
+        ascending: false
+      }
+    )
+    .limit(1)
+    .maybeSingle();
+
+  if (error) {
+    throw new Error(
+      `booking_index lookup failed: ${error.message}`
+    );
+  }
+
+  if (!data?.order_id) {
+    return null;
+  }
+
+  const createdAtMs =
+    Date.parse(data.created_at);
+
+  if (!Number.isFinite(createdAtMs)) {
+    throw new Error(
+      "booking_index returned an invalid created_at"
+    );
+  }
+
+  const hasPickup =
+    data.pickup_lat != null &&
+    data.pickup_lon != null &&
+    Number.isFinite(
+      Number(data.pickup_lat)
+    ) &&
+    Number.isFinite(
+      Number(data.pickup_lon)
+    );
+
+  const record = {
+    orderId:
+      String(data.order_id),
+
+    createdAtMs,
+
+    pickup:
+      hasPickup
+        ? {
+            lat:
+              Number(
+                data.pickup_lat
+              ),
+
+            lng:
+              Number(
+                data.pickup_lon
+              )
+          }
+        : null,
+
+    persistedStatus:
+      data.status || null
+  };
+
+  lastOrderByPhone.set(
+    phone,
+    record
+  );
+
+  console.log(
+    "[BOOKING INDEX] recovered",
+    {
+      phone:
+        maskPhone(phone),
+
+      orderId:
+        record.orderId,
+
+      hasPickup,
+
+      status:
+        record.persistedStatus
+    }
+  );
+
+  return record;
+}
+
+async function resolveRecentBookingByPhone(
+  customerPhone
+) {
+  const phone =
+    String(customerPhone || "").trim();
+
+  if (!isLikelyE164(phone)) {
+    return null;
+  }
+
+  const cached =
+    lastOrderByPhone.get(phone);
+
+  if (cached?.orderId) {
+    const ageMs =
+      Date.now() -
+      Number(cached.createdAtMs || 0);
+
+    if (
+      Number.isFinite(ageMs) &&
+      ageMs >= 0 &&
+      ageMs <= LAST_ORDER_TTL_MS
+    ) {
+      return cached;
+    }
+
+    lastOrderByPhone.delete(phone);
+  }
+
+  return getRecentBookingFromIndex(
+    phone
+  );
+}
 function clampTtl(ttl) {
   const n = Number(ttl);
 
@@ -1617,130 +1781,274 @@ app.post("/track-booking", async (req, res) => {
  * - Vapi tool-calls payload
  *
  * Behavior:
- * - If order_id is provided: fetch status for that order
- * - Else if caller_phone is provided: use most recent cached order for that phone (within TTL)
+ * - If order_id is provided, fetch status for that order.
+ * - Otherwise, resolve the most recent booking by caller_phone.
+ * - Check lastOrderByPhone first.
+ * - Use booking_index only when BOOKING_INDEX_READ_ENABLED=true.
  */
 app.post("/status-booking", async (req, res) => {
   let body;
+
   try {
     body = parseBodyOnce(req);
-  } catch (e) {
+  } catch (error) {
     return res.status(400).json({
       ok: false,
       error: "INVALID_JSON_BODY",
-      message: String(e?.message || e)
+      message: String(
+        error?.message || error
+      )
     });
   }
 
-  const { toolCallId, args } = extractVapiToolCall(body);
-  const input = toolCallId ? args : body;
+  const {
+    toolCallId,
+    args
+  } = extractVapiToolCall(body);
 
-  const caller_phone = String(input?.caller_phone || "").trim();
-  let order_id = String(input?.order_id || "").trim();
+  const input =
+    toolCallId
+      ? args
+      : body;
 
-  // Resolve by phone (most recent order within TTL)
+  const caller_phone =
+    String(
+      input?.caller_phone || ""
+    ).trim();
+
+  let order_id =
+    String(
+      input?.order_id || ""
+    ).trim();
+
+  /*
+   * Resolve by phone:
+   * 1. Check lastOrderByPhone.
+   * 2. If missing and reads are enabled,
+   *    check booking_index.
+   */
   if (!order_id && caller_phone) {
-    const rec = lastOrderByPhone.get(caller_phone);
+    let rec = null;
 
-    if (!rec) {
+    try {
+      rec =
+        await resolveRecentBookingByPhone(
+          caller_phone
+        );
+    } catch (error) {
+      console.error(
+        "[BOOKING INDEX] status lookup failed",
+        {
+          phone:
+            maskPhone(
+              caller_phone
+            ),
+
+          message:
+            String(
+              error?.message ||
+              error
+            )
+        }
+      );
+
       return sendVapiOrSimple(
         res,
         toolCallId,
-        { success: false, error: "No recent booking found for this phone number" },
+        {
+          success: false,
+          error:
+            "Booking lookup unavailable"
+        },
         200
       );
     }
 
-    const ageMs = Date.now() - rec.createdAtMs;
-    if (ageMs > LAST_ORDER_TTL_MS) {
-      lastOrderByPhone.delete(caller_phone);
+    if (!rec?.orderId) {
       return sendVapiOrSimple(
         res,
         toolCallId,
-        { success: false, error: "Last booking for this phone number is too old" },
+        {
+          success: false,
+          error:
+            "No recent booking found for this phone number"
+        },
         200
       );
     }
 
-    order_id = rec.orderId;
+    order_id =
+      String(rec.orderId);
   }
 
   if (!order_id) {
     return sendVapiOrSimple(
       res,
       toolCallId,
-      { success: false, error: "Missing order_id or caller_phone" },
+      {
+        success: false,
+        error:
+          "Missing order_id or caller_phone"
+      },
       200
     );
   }
 
   try {
     requireOfficialEnv();
-    const jwt = await getOfficialTaxiCallerJwt();
+
+    const jwt =
+      await getOfficialTaxiCallerJwt();
 
     const url = joinUrl(
       TAXICALLER_OFFICIAL_API_BASE_URL,
-      `/api/v1/booker/order/${encodeURIComponent(order_id)}/status`
+      `/api/v1/booker/order/${encodeURIComponent(
+        order_id
+      )}/status`
     );
 
-    const tcRes = await fetch(url, {
-      method: "GET",
-      headers: {
-        accept: "application/json",
-        authorization: `Bearer ${jwt}`
-      }
-    });
+    const tcRes =
+      await fetch(
+        url,
+        {
+          method: "GET",
 
-    const text = await tcRes.text();
+          headers: {
+            accept:
+              "application/json",
+
+            authorization:
+              `Bearer ${jwt}`
+          }
+        }
+      );
+
+    const text =
+      await tcRes.text();
 
     let data;
+
     try {
-      data = JSON.parse(text);
+      data =
+        JSON.parse(text);
     } catch {
-      data = { raw: text };
+      data = {
+        raw: text
+      };
     }
 
     if (!tcRes.ok) {
       return sendVapiOrSimple(
         res,
         toolCallId,
-        { success: false, error: `Status error ${tcRes.status}`, data },
+        {
+          success: false,
+          error:
+            `Status error ${tcRes.status}`,
+          data
+        },
         200
       );
     }
 
-    const order_status = data?.order_status || data;
+    const order_status =
+      data?.order_status ||
+      data;
 
-    // ---- FIXED ETA PARSER ----
+    /*
+     * Parse the pickup ETA from the different
+     * response shapes returned by TaxiCaller.
+     */
     let etaSeconds = null;
-    const nodeEtas = order_status?.node_etas;
 
-    if (Array.isArray(nodeEtas) && nodeEtas.length > 0) {
-      const pickupEta = nodeEtas.find((n) => n?.seq === 0) || nodeEtas[0];
-      const nowSec = Math.floor(Date.now() / 1000);
+    const nodeEtas =
+      order_status?.node_etas;
 
-      // Case A: eta is a NUMBER (seconds)
-      if (typeof pickupEta?.eta === "number") {
-        etaSeconds = Math.max(0, pickupEta.eta);
+    if (
+      Array.isArray(nodeEtas) &&
+      nodeEtas.length > 0
+    ) {
+      const pickupEta =
+        nodeEtas.find(
+          (node) =>
+            node?.seq === 0
+        ) ||
+        nodeEtas[0];
+
+      const nowSec =
+        Math.floor(
+          Date.now() / 1000
+        );
+
+      /*
+       * Case A:
+       * eta is already a duration in seconds.
+       */
+      if (
+        typeof pickupEta?.eta ===
+        "number"
+      ) {
+        etaSeconds =
+          Math.max(
+            0,
+            pickupEta.eta
+          );
       }
 
-      // Case B: eta is an OBJECT with arrive/depart as unix seconds (this is your current TaxiCaller format)
-      else if (typeof pickupEta?.eta?.arrive === "number") {
-        etaSeconds = Math.max(0, pickupEta.eta.arrive - nowSec);
+      /*
+       * Case B:
+       * eta.arrive is a Unix timestamp.
+       */
+      else if (
+        typeof pickupEta?.eta
+          ?.arrive === "number"
+      ) {
+        etaSeconds =
+          Math.max(
+            0,
+            pickupEta.eta.arrive -
+              nowSec
+          );
       }
 
-      // Case C: times.arrive unix seconds (alternate format)
-      else if (typeof pickupEta?.times?.arrive === "number") {
-        etaSeconds = Math.max(0, pickupEta.times.arrive - nowSec);
+      /*
+       * Case C:
+       * times.arrive is a Unix timestamp.
+       */
+      else if (
+        typeof pickupEta?.times
+          ?.arrive === "number"
+      ) {
+        etaSeconds =
+          Math.max(
+            0,
+            pickupEta.times.arrive -
+              nowSec
+          );
       }
     }
 
     const etaMinutes =
-      typeof etaSeconds === "number" ? Math.max(0, Math.round(etaSeconds / 60)) : null;
+      typeof etaSeconds === "number"
+        ? Math.max(
+            0,
+            Math.round(
+              etaSeconds / 60
+            )
+          )
+        : null;
 
-    // Optional helper fields (nice for the assistant)
-    const hasDriver = !!order_status?.resource?.driver?.id;
-    const hasVehicle = !!order_status?.resource?.vehicle?.id;
+    const hasDriver =
+      Boolean(
+        order_status?.resource
+          ?.driver?.id
+      );
+
+    const hasVehicle =
+      Boolean(
+        order_status?.resource
+          ?.vehicle?.id
+      );
 
     return sendVapiOrSimple(
       res,
@@ -1748,23 +2056,50 @@ app.post("/status-booking", async (req, res) => {
       {
         success: true,
         order_id,
-        eta_seconds: etaSeconds,
-        eta_minutes: etaMinutes,
-        has_driver: hasDriver,
-        has_vehicle: hasVehicle,
-        status: order_status
+        eta_seconds:
+          etaSeconds,
+        eta_minutes:
+          etaMinutes,
+        has_driver:
+          hasDriver,
+        has_vehicle:
+          hasVehicle,
+        status:
+          order_status
       },
       200
     );
-  } catch (e) {
+  } catch (error) {
+    console.error(
+      "[STATUS BOOKING] failed",
+      {
+        orderId:
+          String(order_id),
+
+        message:
+          String(
+            error?.message ||
+            error
+          )
+      }
+    );
+
     return sendVapiOrSimple(
       res,
       toolCallId,
-      { success: false, error: String(e?.message || e) },
+      {
+        success: false,
+        error:
+          String(
+            error?.message ||
+            error
+          )
+      },
       200
     );
   }
 });
+
 // =========================
 // /fare-estimate
 // =========================
