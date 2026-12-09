@@ -44,17 +44,32 @@ const SUPABASE_SERVICE_ROLE_KEY = String(
 const MEMORY_ENABLED =
   String(process.env.MEMORY_ENABLED || "false").toLowerCase() === "true";
 
+const BOOKING_INDEX_WRITE_ENABLED =
+  String(
+    process.env.BOOKING_INDEX_WRITE_ENABLED || "false"
+  ).toLowerCase() === "true";
+
+const BOOKING_INDEX_READ_ENABLED =
+  String(
+    process.env.BOOKING_INDEX_READ_ENABLED || "false"
+  ).toLowerCase() === "true";
 let supabaseAdmin = null;
 
 function getSupabaseAdmin() {
-  if (supabaseAdmin) return supabaseAdmin;
+  if (supabaseAdmin) {
+    return supabaseAdmin;
+  }
 
   if (!SUPABASE_URL) {
-    throw new Error("Missing env var: SUPABASE_URL");
+    throw new Error(
+      "Missing env var: SUPABASE_URL"
+    );
   }
 
   if (!SUPABASE_SERVICE_ROLE_KEY) {
-    throw new Error("Missing env var: SUPABASE_SERVICE_ROLE_KEY");
+    throw new Error(
+      "Missing env var: SUPABASE_SERVICE_ROLE_KEY"
+    );
   }
 
   supabaseAdmin = createClient(
@@ -70,6 +85,108 @@ function getSupabaseAdmin() {
   );
 
   return supabaseAdmin;
+}
+
+async function persistBookingIndex({
+  customerPhone,
+  orderId,
+  vapiCallId = null,
+  toolCallId = null,
+  pickup = null
+}) {
+  if (!BOOKING_INDEX_WRITE_ENABLED) {
+    return {
+      attempted: false,
+      saved: false
+    };
+  }
+
+  if (!isLikelyE164(customerPhone)) {
+    throw new Error(
+      "Cannot persist booking_index: invalid customer phone"
+    );
+  }
+
+  if (!orderId) {
+    throw new Error(
+      "Cannot persist booking_index: missing orderId"
+    );
+  }
+
+  const nowIso =
+    new Date().toISOString();
+
+  const pickupLat =
+    pickup?.lat != null &&
+    Number.isFinite(
+      Number(pickup.lat)
+    )
+      ? Number(pickup.lat)
+      : null;
+
+  const pickupLon =
+    pickup?.lng != null &&
+    Number.isFinite(
+      Number(pickup.lng)
+    )
+      ? Number(pickup.lng)
+      : null;
+
+  const supabase =
+    getSupabaseAdmin();
+
+  const {
+    error
+  } = await supabase
+    .from("booking_index")
+    .upsert(
+      {
+        customer_phone_e164:
+          String(customerPhone),
+
+        order_id:
+          String(orderId),
+
+        vapi_call_id:
+          vapiCallId || null,
+
+        tool_call_id:
+          toolCallId || null,
+
+        pickup_lat:
+          pickupLat,
+
+        pickup_lon:
+          pickupLon,
+
+        status:
+          "confirmed",
+
+        source:
+          "vapi_sarah",
+
+        last_synced_at:
+          nowIso,
+
+        updated_at:
+          nowIso
+      },
+      {
+        onConflict: "order_id",
+        ignoreDuplicates: false
+      }
+    );
+
+  if (error) {
+    throw new Error(
+      `booking_index upsert failed: ${error.message}`
+    );
+  }
+
+  return {
+    attempted: true,
+    saved: true
+  };
 }
 
 const GOOGLE_MAPS_API_KEY = String(process.env.GOOGLE_MAPS_API_KEY || "");
@@ -775,6 +892,15 @@ app.get(
 app.get("/routes-check", (_req, res) => {
   return res.status(200).json({
     ok: true,
+
+    features: {
+  bookingIndexWriteEnabled:
+    BOOKING_INDEX_WRITE_ENABLED,
+
+  bookingIndexReadEnabled:
+    BOOKING_INDEX_READ_ENABLED
+},
+    
     routes: [
       "/routes-check",
       "/memory-health",
@@ -930,6 +1056,80 @@ app.post("/create-booking", async (req, res) => {
         pickup
       });
 
+      if (BOOKING_INDEX_WRITE_ENABLED) {
+  void persistBookingIndex({
+    customerPhone:
+      customer_phone,
+
+    orderId:
+      result.booking_id,
+
+    vapiCallId:
+      vapiCallId || null,
+
+    toolCallId:
+      toolCallId || null,
+
+    pickup
+  })
+    .then(() => {
+      console.log(
+        "[BOOKING INDEX] saved",
+        {
+          phone:
+            maskPhone(
+              customer_phone
+            ),
+
+          orderId:
+            String(
+              result.booking_id
+            ),
+
+          hasVapiCallId:
+            Boolean(
+              vapiCallId
+            ),
+
+          hasToolCallId:
+            Boolean(
+              toolCallId
+            ),
+
+          hasPickup:
+            Boolean(
+              pickup
+            )
+        }
+      );
+    })
+    .catch((error) => {
+      /*
+       * TaxiCaller already created the booking.
+       * A database failure must never cause another booking attempt.
+       */
+      console.error(
+        "[BOOKING INDEX] save failed",
+        {
+          phone:
+            maskPhone(
+              customer_phone
+            ),
+
+          orderId:
+            String(
+              result.booking_id
+            ),
+
+          message:
+            String(
+              error?.message ||
+              error
+            )
+        }
+      );
+    });
+}
       console.log(
         "[create-booking] saved lastOrderByPhone",
         {
