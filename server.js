@@ -1510,152 +1510,490 @@ app.post("/cancel-booking", async (req, res) => {
 });
 /**
  * =========================
- * /get-booking-eta (by order_id OR caller_phone)
+ * /get-booking-eta
  * =========================
  * Accepts:
  * - Direct JSON: { order_id?, caller_phone? }
  * - Vapi tool-calls payload
  *
  * Behavior:
- * - If order_id is provided: checks that order
- * - Else if caller_phone provided: resolves most recent booking within TTL
- * - Calls TaxiCaller track -> if vehicle.pos exists, compute ETA minutes (vehicle -> pickup) via Google Routes
- * - If no vehicle.pos yet, returns status "not_assigned"
+ * - Resolve the booking from memory or booking_index.
+ * - Check TaxiCaller status before calculating ETA.
+ * - If the driver is waiting at pickup, return arrived.
+ * - Otherwise, use vehicle position and Google Routes.
  */
-app.post("/get-booking-eta", async (req, res) => {
-  let body;
-  try {
-    body = parseBodyOnce(req);
-  } catch (e) {
-    return res.status(400).json({
-      ok: false,
-      error: "INVALID_JSON_BODY",
-      message: String(e?.message || e)
-    });
-  }
+app.post(
+  "/get-booking-eta",
+  async (req, res) => {
+    let body;
 
-  const { toolCallId, args } = extractVapiToolCall(body);
-  const input = toolCallId ? args : body;
-
-  const caller_phone = String(input?.caller_phone || "").trim();
-  let order_id = String(input?.order_id || "").trim();
-
-  // Resolve by phone (most recent order within TTL)
-  let rec = null;
-  if (!order_id && caller_phone) {
-    rec = lastOrderByPhone.get(caller_phone);
-
-    if (!rec) {
-      return sendVapiOrSimple(
-        res,
-        toolCallId,
-        { success: false, error: "No recent booking found for this phone number" },
-        200
-      );
-    }
-
-    const ageMs = Date.now() - rec.createdAtMs;
-    if (ageMs > LAST_ORDER_TTL_MS) {
-      lastOrderByPhone.delete(caller_phone);
-      return sendVapiOrSimple(
-        res,
-        toolCallId,
-        { success: false, error: "Last booking for this phone number is too old to check ETA automatically" },
-        200
-      );
-    }
-
-    order_id = rec.orderId;
-  } else if (caller_phone) {
-    rec = lastOrderByPhone.get(caller_phone) || null;
-  }
-
-  if (!order_id) {
-    return sendVapiOrSimple(
-      res,
-      toolCallId,
-      { success: false, error: "Missing order_id or caller_phone" },
-      200
-    );
-  }
-
-  const pickup = rec?.pickup;
-  if (!pickup) {
-    return sendVapiOrSimple(
-      res,
-      toolCallId,
-      {
-        success: false,
-        order_id,
-        error: "Missing pickup coords in cache. Save pickup lat/lng during create-booking."
-      },
-      200
-    );
-  }
-
-  try {
-    requireOfficialEnv();
-    const jwt = await getOfficialTaxiCallerJwt();
-
-    const url = joinUrl(
-      TAXICALLER_OFFICIAL_API_BASE_URL,
-      `/api/v1/booker/order/${encodeURIComponent(order_id)}/track`
-    );
-
-    const tcRes = await fetch(url, {
-      method: "GET",
-      headers: {
-        accept: "application/json",
-        authorization: `Bearer ${jwt}`
-      }
-    });
-
-    const text = await tcRes.text();
-
-    let data;
     try {
-      data = JSON.parse(text);
-    } catch {
-      data = { raw: text };
+      body = parseBodyOnce(req);
+    } catch (error) {
+      return res.status(400).json({
+        ok: false,
+        error:
+          "INVALID_JSON_BODY",
+        message:
+          String(
+            error?.message ||
+            error
+          )
+      });
     }
 
-    if (!tcRes.ok) {
+    const {
+      toolCallId,
+      args
+    } = extractVapiToolCall(body);
+
+    const input =
+      toolCallId
+        ? args
+        : body;
+
+    const caller_phone =
+      String(
+        input?.caller_phone ||
+        input?.customer_phone ||
+        ""
+      ).trim();
+
+    let order_id =
+      String(
+        input?.order_id || ""
+      ).trim();
+
+    let rec = null;
+
+    /*
+     * Resolve the recent booking using:
+     * 1. lastOrderByPhone
+     * 2. booking_index when enabled
+     */
+    if (caller_phone) {
+      try {
+        rec =
+          await resolveRecentBookingByPhone(
+            caller_phone
+          );
+      } catch (error) {
+        console.error(
+          "[BOOKING INDEX] ETA lookup failed",
+          {
+            phone:
+              maskPhone(
+                caller_phone
+              ),
+
+            message:
+              String(
+                error?.message ||
+                error
+              )
+          }
+        );
+
+        return sendVapiOrSimple(
+          res,
+          toolCallId,
+          {
+            success: false,
+            error:
+              "Booking lookup unavailable"
+          },
+          200
+        );
+      }
+    }
+
+    if (!order_id && rec?.orderId) {
+      order_id =
+        String(rec.orderId);
+    }
+
+    /*
+     * If an explicit order_id does not match
+     * the phone's latest booking, do not use
+     * coordinates belonging to another order.
+     */
+    if (
+      order_id &&
+      rec?.orderId &&
+      String(rec.orderId) !==
+        String(order_id)
+    ) {
+      rec = null;
+    }
+
+    if (!order_id) {
       return sendVapiOrSimple(
         res,
         toolCallId,
-        { success: false, error: `Track error ${tcRes.status}`, data },
+        {
+          success: false,
+          error:
+            "No recent booking found for this phone number"
+        },
         200
       );
     }
 
-    const pos = data?.track?.vehicle?.pos;
-    if (!pos) {
+    try {
+      requireOfficialEnv();
+
+      const jwt =
+        await getOfficialTaxiCallerJwt();
+
+      /*
+       * First check the official order status.
+       */
+      const statusUrl = joinUrl(
+        TAXICALLER_OFFICIAL_API_BASE_URL,
+        `/api/v1/booker/order/${encodeURIComponent(
+          order_id
+        )}/status`
+      );
+
+      const statusResponse =
+        await fetch(
+          statusUrl,
+          {
+            method: "GET",
+
+            headers: {
+              accept:
+                "application/json",
+
+              authorization:
+                `Bearer ${jwt}`
+            }
+          }
+        );
+
+      const statusText =
+        await statusResponse.text();
+
+      let statusData;
+
+      try {
+        statusData =
+          JSON.parse(statusText);
+      } catch {
+        statusData = {
+          raw: statusText
+        };
+      }
+
+      if (!statusResponse.ok) {
+        return sendVapiOrSimple(
+          res,
+          toolCallId,
+          {
+            success: false,
+            order_id,
+            error:
+              `Status error ${statusResponse.status}`,
+            data:
+              statusData
+          },
+          200
+        );
+      }
+
+      const orderStatus =
+        statusData?.order_status ||
+        statusData;
+
+      const jobState =
+        String(
+          orderStatus?.job?.state ||
+          ""
+        ).toLowerCase();
+
+      const nodeReports =
+        Array.isArray(
+          orderStatus?.node_reports
+        )
+          ? orderStatus.node_reports
+          : [];
+
+      const pickupReport =
+        nodeReports.find(
+          (node) =>
+            node?.seq === 0
+        ) || null;
+
+      const pickupArrivedAt =
+        Number(
+          pickupReport?.times
+            ?.arrive || 0
+        );
+
+      const pickupDepartedAt =
+        Number(
+          pickupReport?.times
+            ?.depart || 0
+        );
+
+      const driverAtPickup =
+        jobState === "waiting" &&
+        pickupArrivedAt > 0 &&
+        pickupDepartedAt === 0;
+
+      const passengerPickedUp =
+        pickupDepartedAt > 0;
+
+      const hasDriver =
+        Boolean(
+          orderStatus?.resource
+            ?.driver?.id
+        );
+
+      const hasVehicle =
+        Boolean(
+          orderStatus?.resource
+            ?.vehicle?.id
+        );
+
+      /*
+       * The driver has arrived and is waiting.
+       * No Google ETA calculation is needed.
+       */
+      if (driverAtPickup) {
+        return sendVapiOrSimple(
+          res,
+          toolCallId,
+          {
+            success: true,
+            order_id,
+            status:
+              "arrived",
+            eta_minutes: 0,
+            driver_at_pickup:
+              true,
+            passenger_picked_up:
+              false,
+            job_state:
+              jobState,
+            has_driver:
+              hasDriver,
+            has_vehicle:
+              hasVehicle
+          },
+          200
+        );
+      }
+
+      /*
+       * The vehicle already departed from pickup.
+       * ETA to pickup is no longer applicable.
+       */
+      if (passengerPickedUp) {
+        return sendVapiOrSimple(
+          res,
+          toolCallId,
+          {
+            success: true,
+            order_id,
+            status:
+              "picked_up",
+            eta_minutes:
+              null,
+            driver_at_pickup:
+              false,
+            passenger_picked_up:
+              true,
+            job_state:
+              jobState,
+            has_driver:
+              hasDriver,
+            has_vehicle:
+              hasVehicle
+          },
+          200
+        );
+      }
+
+      const pickup =
+        rec?.pickup;
+
+      if (!pickup) {
+        return sendVapiOrSimple(
+          res,
+          toolCallId,
+          {
+            success: false,
+            order_id,
+            error:
+              "Missing pickup coordinates for ETA calculation"
+          },
+          200
+        );
+      }
+
+      /*
+       * The driver has not arrived.
+       * Request current vehicle tracking.
+       */
+      const trackUrl = joinUrl(
+        TAXICALLER_OFFICIAL_API_BASE_URL,
+        `/api/v1/booker/order/${encodeURIComponent(
+          order_id
+        )}/track`
+      );
+
+      const trackResponse =
+        await fetch(
+          trackUrl,
+          {
+            method: "GET",
+
+            headers: {
+              accept:
+                "application/json",
+
+              authorization:
+                `Bearer ${jwt}`
+            }
+          }
+        );
+
+      const trackText =
+        await trackResponse.text();
+
+      let trackData;
+
+      try {
+        trackData =
+          JSON.parse(trackText);
+      } catch {
+        trackData = {
+          raw: trackText
+        };
+      }
+
+      if (!trackResponse.ok) {
+        return sendVapiOrSimple(
+          res,
+          toolCallId,
+          {
+            success: false,
+            order_id,
+            error:
+              `Track error ${trackResponse.status}`,
+            data:
+              trackData
+          },
+          200
+        );
+      }
+
+      const pos =
+        trackData?.track
+          ?.vehicle?.pos;
+
+      if (
+        !Array.isArray(pos) ||
+        pos.length < 2
+      ) {
+        return sendVapiOrSimple(
+          res,
+          toolCallId,
+          {
+            success: true,
+            order_id,
+
+            status:
+              hasDriver
+                ? "assigned_no_eta"
+                : "not_assigned",
+
+            eta_minutes:
+              null,
+
+            driver_at_pickup:
+              false,
+
+            passenger_picked_up:
+              false,
+
+            job_state:
+              jobState,
+
+            has_driver:
+              hasDriver,
+
+            has_vehicle:
+              hasVehicle
+          },
+          200
+        );
+      }
+
+      const vehicleLatLng =
+        tcPosToLatLng(pos);
+
+      const eta_minutes =
+        await computeEtaMinutesGoogleRoutes(
+          vehicleLatLng,
+          pickup
+        );
+
       return sendVapiOrSimple(
         res,
         toolCallId,
-        { success: true, order_id, status: "not_assigned" },
+        {
+          success: true,
+          order_id,
+          status:
+            "en_route",
+          eta_minutes,
+          driver_at_pickup:
+            false,
+          passenger_picked_up:
+            false,
+          job_state:
+            jobState,
+          has_driver:
+            hasDriver,
+          has_vehicle:
+            hasVehicle
+        },
+        200
+      );
+    } catch (error) {
+      console.error(
+        "[GET BOOKING ETA] failed",
+        {
+          orderId:
+            String(order_id),
+
+          message:
+            String(
+              error?.message ||
+              error
+            )
+        }
+      );
+
+      return sendVapiOrSimple(
+        res,
+        toolCallId,
+        {
+          success: false,
+          order_id,
+          error:
+            String(
+              error?.message ||
+              error
+            )
+        },
         200
       );
     }
-
-    const vehicleLatLng = tcPosToLatLng(pos);
-    const eta_minutes = await computeEtaMinutesGoogleRoutes(vehicleLatLng, pickup);
-
-    return sendVapiOrSimple(
-      res,
-      toolCallId,
-      { success: true, order_id, status: "en_route", eta_minutes },
-      200
-    );
-  } catch (e) {
-    return sendVapiOrSimple(
-      res,
-      toolCallId,
-      { success: false, order_id, error: String(e?.message || e) },
-      200
-    );
   }
-});
+);
 /**
  * =========================
  * /track-booking (by order_id OR caller_phone)
