@@ -219,26 +219,9 @@ function joinUrl(base, path) {
   return `${String(base || "").replace(/\/+$/, "")}/${String(path || "").replace(/^\/+/, "")}`;
 }
 
-function redact(s) {
-  const str = String(s ?? "");
-  if (!str) return "";
-  if (str.length <= 12) return "***";
-  return str.slice(0, 6) + "…" + str.slice(-4);
-}
-
 function maskPhone(s) {
   const str = String(s ?? "");
   return str.replace(/\d(?=\d{2})/g, "*");
-}
-
-function safeJsonSnippet(obj, maxLen = 1200) {
-  try {
-    const raw = JSON.stringify(obj);
-    const masked = raw.replace(/\+?\d[\d\-\s().]{7,}\d/g, (m) => maskPhone(m));
-    return masked.length > maxLen ? masked.slice(0, maxLen) + "…" : masked;
-  } catch {
-    return "[unstringifiable]";
-  }
 }
 
 function isLikelyE164(phone) {
@@ -393,7 +376,9 @@ async function geocode(address) {
   const data = await res.json();
 
   if (data.status !== "OK" || !data.results?.[0]) {
-    throw new Error(`Geocode failed for "${address}": ${data.status}`);
+    throw new Error(
+  `Geocode failed: ${data.status}`
+);
   }
 
   const loc = data.results[0].geometry.location;
@@ -926,12 +911,28 @@ async function createBookerOrderOfficial({ pickup_address, destination_address, 
 
   const url = joinUrl(TAXICALLER_OFFICIAL_API_BASE_URL, "/api/v1/booker/order");
 
-  console.log("[OFFICIAL BOOKER] request", {
-    method: "POST",
-    url,
-    customer_phone: maskPhone(phone),
-    payloadSnippet: safeJsonSnippet(payload, 1600)
-  });
+  console.log(
+  "[OFFICIAL BOOKER] request",
+  {
+    method:
+      "POST",
+
+    endpoint:
+      url,
+
+    customer_phone:
+      maskPhone(phone),
+
+    companyId:
+      TAXICALLER_COMPANY_ID,
+
+    routeDistanceMeters:
+      r.dist,
+
+    routeDurationSeconds:
+      r.edur
+  }
+);
 
   const res = await fetch(url, {
     method: "POST",
@@ -945,15 +946,16 @@ async function createBookerOrderOfficial({ pickup_address, destination_address, 
 
   const text = await res.text();
 
-  const safeTextPreview = String(text || "")
-    .replace(/"order_token"\s*:\s*"([^"]+)"/, (_m, tok) => `"order_token":"${redact(tok)}"`)
-    .slice(0, 600);
+  console.log(
+  "[OFFICIAL BOOKER] response",
+  {
+    status:
+      res.status,
 
-  console.log("[OFFICIAL BOOKER] response", {
-    status: res.status,
-    ok: res.ok,
-    bodyPreview: safeTextPreview
-  });
+    ok:
+      res.ok
+  }
+);
 
   let data;
   try {
@@ -963,17 +965,22 @@ async function createBookerOrderOfficial({ pickup_address, destination_address, 
   }
 
   if (!res.ok) {
-    return { success: false, error: `Booker order error ${res.status}: ${safeTextPreview}` };
-  }
+  return {
+    success: false,
+    error:
+      `Booker order error ${res.status}`
+  };
+}
 
   const bookingId = data?.order?.order_id ?? null;
 
   if (!bookingId) {
-    return {
-      success: false,
-      error: `Missing response.order.order_id. Response preview: ${safeJsonSnippet(data, 800)}`
-    };
-  }
+  return {
+    success: false,
+    error:
+      "TaxiCaller response did not include order_id"
+  };
+}
 
   try {
     const assignment = await autoAssignBookerOrderOfficial({
@@ -1000,7 +1007,8 @@ async function createBookerOrderOfficial({ pickup_address, destination_address, 
   eta_minutes:
     null,
 
-  assignment
+  assignment_received:
+    Boolean(assignment)
 };
   } catch (error) {
     console.error(
@@ -1182,13 +1190,33 @@ app.post("/create-booking", async (req, res) => {
     ""
   ).trim();
 
-  console.log("[/create-booking] input", {
-    pickup_address,
-    destination_address,
-    customer_phone: maskPhone(customer_phone),
-    notesLen: notes.length,
-    toolCallId: toolCallId || null
-  });
+  console.log(
+  "[/create-booking] input",
+  {
+    hasPickupAddress:
+      Boolean(
+        pickup_address
+      ),
+
+    hasDestinationAddress:
+      Boolean(
+        destination_address
+      ),
+
+    customer_phone:
+      maskPhone(
+        customer_phone
+      ),
+
+    notesLen:
+      notes.length,
+
+    hasToolCallId:
+      Boolean(
+        toolCallId
+      )
+  }
+);
 
   let result;
 
@@ -2946,7 +2974,9 @@ app.post("/fare-estimate", async (req, res) => {
       const r = await fetch(url);
       const j = await r.json();
       const loc = j?.results?.[0]?.geometry?.location;
-      if (!loc) throw new Error(`Could not geocode address: ${address}`);
+      if (!loc) throw new Error(
+  "Could not geocode requested address"
+);
       return { lat: loc.lat, lng: loc.lng, formatted: j.results[0].formatted_address };
     };
 
