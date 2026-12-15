@@ -982,12 +982,22 @@ async function createBookerOrderOfficial({ pickup_address, destination_address, 
     });
 
     return {
-      success: true,
-      booking_id: String(bookingId),
-      auto_dispatch_started: true,
-      assignment,
-      eta: "Soon"
-    };
+  success: true,
+
+  booking_id:
+    String(bookingId),
+
+  auto_dispatch_started:
+    true,
+
+  dispatch_status:
+    "assignment_requested",
+
+  eta_minutes:
+    null,
+
+  assignment
+};
   } catch (error) {
     console.error(
       "[OFFICIAL ASSIGN] booking created but Auto Dispatch failed",
@@ -1000,12 +1010,26 @@ async function createBookerOrderOfficial({ pickup_address, destination_address, 
     // La reserva ya fue creada. No se debe volver a crear porque
     // podría generar un viaje duplicado.
     return {
-      success: true,
-      booking_id: String(bookingId),
-      auto_dispatch_started: false,
-      warning: String(error?.message || error),
-      eta: "Soon"
-    };
+  success: true,
+
+  booking_id:
+    String(bookingId),
+
+  auto_dispatch_started:
+    false,
+
+  dispatch_status:
+    "booking_created_assignment_pending",
+
+  eta_minutes:
+    null,
+
+  warning:
+    String(
+      error?.message ||
+      error
+    )
+};
   }
 }
 /**
