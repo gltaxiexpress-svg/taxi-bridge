@@ -488,13 +488,17 @@ async function getRecentBookingFromIndex(
       ].join(",")
     )
     .eq(
-      "customer_phone_e164",
-      phone
-    )
-    .gte(
-      "created_at",
-      minimumCreatedAt
-    )
+  "customer_phone_e164",
+  phone
+)
+.neq(
+  "status",
+  "cancelled"
+)
+.gte(
+  "created_at",
+  minimumCreatedAt
+)
     .order(
       "created_at",
       {
@@ -1423,115 +1427,382 @@ app.post("/create-booking", async (req, res) => {
  * - Vapi tool-calls payload
  *
  * Behavior:
- * - If order_id is provided: cancel that order
- * - Else if caller_phone is provided: cancel most recent order for that phone (from lastOrderByPhone)
+ * - Resolve from memory or booking_index.
+ * - Cancel the order in TaxiCaller.
+ * - Mark the booking as cancelled in Supabase.
+ * - Clear matching in-memory records.
  */
-app.post("/cancel-booking", async (req, res) => {
-  let body;
-  try {
-    body = parseBodyOnce(req);
-  } catch (e) {
-    return res.status(400).json({
-      ok: false,
-      error: "INVALID_JSON_BODY",
-      message: String(e?.message || e)
-    });
-  }
+app.post(
+  "/cancel-booking",
+  async (req, res) => {
+    let body;
 
-  const { toolCallId, args } = extractVapiToolCall(body);
-  const input = toolCallId ? args : body;
-
-  const phone = String(input?.caller_phone || input?.customer_phone || "").trim();
-  const orderId = String(input?.order_id || "").trim();
-  const reason = input?.reason != null ? String(input.reason) : "";
-
-  if (phone && !/^\+[1-9]\d{7,14}$/.test(phone)) {
-    return sendVapiOrSimple(
-      res,
-      toolCallId,
-      { success: false, error: "Invalid phone. Must be E.164 like +15709290722" },
-      200
-    );
-  }
-
-  let resolvedOrderId = orderId;
-
-  if (!resolvedOrderId && phone) {
-    const rec = lastOrderByPhone.get(phone);
-    if (rec?.orderId) resolvedOrderId = rec.orderId;
-  }
-
-  if (!resolvedOrderId) {
-    return sendVapiOrSimple(
-      res,
-      toolCallId,
-      {
-        success: false,
-        error: "MISSING_ORDER_ID",
-        message: "No tengo el número de pedido. Dígame el order_id o vuelva a reservar y luego cancelar."
-      },
-      200
-    );
-  }
-
-  try {
-    requireOfficialEnv();
-    const jwt = await getOfficialTaxiCallerJwt();
-
-    const url = joinUrl(
-      TAXICALLER_OFFICIAL_API_BASE_URL,
-      `/api/v1/booker/order/${encodeURIComponent(resolvedOrderId)}/cancel`
-    );
-
-    const tcRes = await fetch(url, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        accept: "application/json",
-        authorization: `Bearer ${jwt}`
-      },
-      body: JSON.stringify({ reason })
-    });
-
-    const text = await tcRes.text();
-
-    let data;
     try {
-      data = JSON.parse(text);
-    } catch {
-      data = { raw: text };
+      body = parseBodyOnce(req);
+    } catch (error) {
+      return res.status(400).json({
+        ok: false,
+        error:
+          "INVALID_JSON_BODY",
+        message:
+          String(
+            error?.message ||
+            error
+          )
+      });
     }
 
-    if (!tcRes.ok) {
+    const {
+      toolCallId,
+      args
+    } = extractVapiToolCall(body);
+
+    const input =
+      toolCallId
+        ? args
+        : body;
+
+    const phone =
+      String(
+        input?.caller_phone ||
+        input?.customer_phone ||
+        ""
+      ).trim();
+
+    let resolvedOrderId =
+      String(
+        input?.order_id || ""
+      ).trim();
+
+    const reason =
+      input?.reason != null
+        ? String(input.reason)
+        : "";
+
+    if (
+      phone &&
+      !isLikelyE164(phone)
+    ) {
       return sendVapiOrSimple(
         res,
         toolCallId,
-        { success: false, error: `Cancel error ${tcRes.status}`, data },
+        {
+          success: false,
+          error:
+            "Invalid phone. Must be E.164"
+        },
         200
       );
     }
 
-    // optional: clear cached last order so it can't be canceled twice
-    if (phone) {
-      const rec = lastOrderByPhone.get(phone);
-      if (rec?.orderId === resolvedOrderId) lastOrderByPhone.delete(phone);
+    /*
+     * Resolve by phone:
+     * 1. lastOrderByPhone
+     * 2. booking_index
+     */
+    if (
+      !resolvedOrderId &&
+      phone
+    ) {
+      let rec = null;
+
+      try {
+        rec =
+          await resolveRecentBookingByPhone(
+            phone
+          );
+      } catch (error) {
+        console.error(
+          "[BOOKING INDEX] cancellation lookup failed",
+          {
+            phone:
+              maskPhone(phone),
+
+            message:
+              String(
+                error?.message ||
+                error
+              )
+          }
+        );
+
+        return sendVapiOrSimple(
+          res,
+          toolCallId,
+          {
+            success: false,
+            error:
+              "Booking lookup unavailable"
+          },
+          200
+        );
+      }
+
+      if (rec?.orderId) {
+        resolvedOrderId =
+          String(rec.orderId);
+      }
     }
 
-    return sendVapiOrSimple(
-      res,
-      toolCallId,
-      { success: true, order_id: resolvedOrderId, order_status: data?.order_status || data },
-      200
-    );
-  } catch (e) {
-    return sendVapiOrSimple(
-      res,
-      toolCallId,
-      { success: false, error: String(e?.message || e) },
-      200
-    );
+    if (!resolvedOrderId) {
+      return sendVapiOrSimple(
+        res,
+        toolCallId,
+        {
+          success: false,
+          error:
+            "MISSING_ORDER_ID",
+          message:
+            "No recent booking was found to cancel."
+        },
+        200
+      );
+    }
+
+    try {
+      requireOfficialEnv();
+
+      const jwt =
+        await getOfficialTaxiCallerJwt();
+
+      const url = joinUrl(
+        TAXICALLER_OFFICIAL_API_BASE_URL,
+        `/api/v1/booker/order/${encodeURIComponent(
+          resolvedOrderId
+        )}/cancel`
+      );
+
+      const tcRes =
+        await fetch(
+          url,
+          {
+            method: "POST",
+
+            headers: {
+              "content-type":
+                "application/json",
+
+              accept:
+                "application/json",
+
+              authorization:
+                `Bearer ${jwt}`
+            },
+
+            body:
+              JSON.stringify({
+                reason
+              })
+          }
+        );
+
+      const text =
+        await tcRes.text();
+
+      let data;
+
+      try {
+        data =
+          JSON.parse(text);
+      } catch {
+        data = {
+          raw: text
+        };
+      }
+
+      if (!tcRes.ok) {
+        console.error(
+          "[CANCEL BOOKING] TaxiCaller rejected cancellation",
+          {
+            orderId:
+              String(
+                resolvedOrderId
+              ),
+
+            status:
+              tcRes.status
+          }
+        );
+
+        return sendVapiOrSimple(
+          res,
+          toolCallId,
+          {
+            success: false,
+            order_id:
+              resolvedOrderId,
+            error:
+              `Cancel error ${tcRes.status}`
+          },
+          200
+        );
+      }
+
+      /*
+       * TaxiCaller already canceled the order.
+       * A Supabase failure must not turn this
+       * into a failed cancellation.
+       */
+      let bookingIndexUpdated =
+        false;
+
+      if (
+        BOOKING_INDEX_WRITE_ENABLED
+      ) {
+        try {
+          const nowIso =
+            new Date().toISOString();
+
+          const supabase =
+            getSupabaseAdmin();
+
+          const {
+            data: updatedRows,
+            error: updateError
+          } = await supabase
+            .from("booking_index")
+            .update({
+              status:
+                "cancelled",
+
+              cancelled_at:
+                nowIso,
+
+              last_synced_at:
+                nowIso,
+
+              updated_at:
+                nowIso
+            })
+            .eq(
+              "order_id",
+              String(
+                resolvedOrderId
+              )
+            )
+            .select(
+              "order_id"
+            );
+
+          if (updateError) {
+            throw updateError;
+          }
+
+          bookingIndexUpdated =
+            Array.isArray(
+              updatedRows
+            ) &&
+            updatedRows.length > 0;
+
+          console.log(
+            "[BOOKING INDEX] cancellation saved",
+            {
+              orderId:
+                String(
+                  resolvedOrderId
+                ),
+
+              updated:
+                bookingIndexUpdated
+            }
+          );
+        } catch (error) {
+          console.error(
+            "[BOOKING INDEX] cancellation update failed",
+            {
+              orderId:
+                String(
+                  resolvedOrderId
+                ),
+
+              message:
+                String(
+                  error?.message ||
+                  error
+                )
+            }
+          );
+        }
+      }
+
+      /*
+       * Remove every cached phone record
+       * pointing to the cancelled order.
+       */
+      for (
+        const [
+          phoneKey,
+          record
+        ] of lastOrderByPhone
+      ) {
+        if (
+          String(
+            record?.orderId || ""
+          ) ===
+          String(
+            resolvedOrderId
+          )
+        ) {
+          lastOrderByPhone.delete(
+            phoneKey
+          );
+        }
+      }
+
+      return sendVapiOrSimple(
+        res,
+        toolCallId,
+        {
+          success: true,
+
+          order_id:
+            resolvedOrderId,
+
+          status:
+            "cancelled",
+
+          booking_index_updated:
+            bookingIndexUpdated
+        },
+        200
+      );
+    } catch (error) {
+      console.error(
+        "[CANCEL BOOKING] failed",
+        {
+          orderId:
+            String(
+              resolvedOrderId
+            ),
+
+          message:
+            String(
+              error?.message ||
+              error
+            )
+        }
+      );
+
+      return sendVapiOrSimple(
+        res,
+        toolCallId,
+        {
+          success: false,
+
+          order_id:
+            resolvedOrderId,
+
+          error:
+            String(
+              error?.message ||
+              error
+            )
+        },
+        200
+      );
+    }
   }
-});
+);
 /**
  * =========================
  * /get-booking-eta
