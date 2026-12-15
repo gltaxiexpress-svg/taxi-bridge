@@ -1996,120 +1996,244 @@ app.post(
 );
 /**
  * =========================
- * /track-booking (by order_id OR caller_phone)
+ * /track-booking
  * =========================
  * Accepts:
  * - Direct JSON: { order_id?, caller_phone? }
  * - Vapi tool-calls payload
  *
  * Behavior:
- * - If order_id is provided: tracks that exact order
- * - Else if caller_phone is provided: tracks the most recent booking for that phone within last 60 minutes
+ * - If order_id is provided, track that order.
+ * - Otherwise, resolve the recent booking from
+ *   memory or booking_index.
  */
-app.post("/track-booking", async (req, res) => {
-  let body;
-  try {
-    body = parseBodyOnce(req);
-  } catch (e) {
-    return res.status(400).json({
-      ok: false,
-      error: "INVALID_JSON_BODY",
-      message: String(e?.message || e)
-    });
-  }
+app.post(
+  "/track-booking",
+  async (req, res) => {
+    let body;
 
-  const { toolCallId, args } = extractVapiToolCall(body);
-  const input = toolCallId ? args : body;
-
-  const caller_phone = String(input?.caller_phone || "").trim();
-  let order_id = String(input?.order_id || "").trim();
-
-  // Resolve by phone (most recent order within TTL)
-  if (!order_id && caller_phone) {
-    const rec = lastOrderByPhone.get(caller_phone);
-
-    if (!rec) {
-      return sendVapiOrSimple(
-        res,
-        toolCallId,
-        { success: false, error: "No recent booking found for this phone number" },
-        200
-      );
-    }
-
-    const ageMs = Date.now() - rec.createdAtMs;
-    if (ageMs > LAST_ORDER_TTL_MS) {
-      lastOrderByPhone.delete(caller_phone);
-      return sendVapiOrSimple(
-        res,
-        toolCallId,
-        { success: false, error: "Last booking for this phone number is too old to track automatically" },
-        200
-      );
-    }
-
-    order_id = rec.orderId;
-  }
-
-  if (!order_id) {
-    return sendVapiOrSimple(
-      res,
-      toolCallId,
-      { success: false, error: "Missing order_id or caller_phone" },
-      200
-    );
-  }
-
-  try {
-    requireOfficialEnv();
-    const jwt = await getOfficialTaxiCallerJwt();
-
-    const url = joinUrl(
-      TAXICALLER_OFFICIAL_API_BASE_URL,
-      `/api/v1/booker/order/${encodeURIComponent(order_id)}/track`
-    );
-
-    const tcRes = await fetch(url, {
-      method: "GET",
-      headers: {
-        accept: "application/json",
-        authorization: `Bearer ${jwt}`
-      }
-    });
-
-    const text = await tcRes.text();
-
-    let data;
     try {
-      data = JSON.parse(text);
-    } catch {
-      data = { raw: text };
+      body = parseBodyOnce(req);
+    } catch (error) {
+      return res.status(400).json({
+        ok: false,
+        error:
+          "INVALID_JSON_BODY",
+        message:
+          String(
+            error?.message ||
+            error
+          )
+      });
     }
 
-    if (!tcRes.ok) {
+    const {
+      toolCallId,
+      args
+    } = extractVapiToolCall(body);
+
+    const input =
+      toolCallId
+        ? args
+        : body;
+
+    const caller_phone =
+      String(
+        input?.caller_phone ||
+        input?.customer_phone ||
+        ""
+      ).trim();
+
+    let order_id =
+      String(
+        input?.order_id || ""
+      ).trim();
+
+    /*
+     * Resolve by phone using memory first,
+     * then booking_index when enabled.
+     */
+    if (!order_id && caller_phone) {
+      let rec = null;
+
+      try {
+        rec =
+          await resolveRecentBookingByPhone(
+            caller_phone
+          );
+      } catch (error) {
+        console.error(
+          "[BOOKING INDEX] tracking lookup failed",
+          {
+            phone:
+              maskPhone(
+                caller_phone
+              ),
+
+            message:
+              String(
+                error?.message ||
+                error
+              )
+          }
+        );
+
+        return sendVapiOrSimple(
+          res,
+          toolCallId,
+          {
+            success: false,
+            error:
+              "Booking lookup unavailable"
+          },
+          200
+        );
+      }
+
+      if (!rec?.orderId) {
+        return sendVapiOrSimple(
+          res,
+          toolCallId,
+          {
+            success: false,
+            error:
+              "No recent booking found for this phone number"
+          },
+          200
+        );
+      }
+
+      order_id =
+        String(rec.orderId);
+    }
+
+    if (!order_id) {
       return sendVapiOrSimple(
         res,
         toolCallId,
-        { success: false, error: `Track error ${tcRes.status}`, data },
+        {
+          success: false,
+          error:
+            "Missing order_id or caller_phone"
+        },
         200
       );
     }
 
-    return sendVapiOrSimple(
-      res,
-      toolCallId,
-      { success: true, order_id, track: data?.track || data },
-      200
-    );
-  } catch (e) {
-    return sendVapiOrSimple(
-      res,
-      toolCallId,
-      { success: false, error: String(e?.message || e) },
-      200
-    );
+    try {
+      requireOfficialEnv();
+
+      const jwt =
+        await getOfficialTaxiCallerJwt();
+
+      const url = joinUrl(
+        TAXICALLER_OFFICIAL_API_BASE_URL,
+        `/api/v1/booker/order/${encodeURIComponent(
+          order_id
+        )}/track`
+      );
+
+      const tcRes =
+        await fetch(
+          url,
+          {
+            method: "GET",
+
+            headers: {
+              accept:
+                "application/json",
+
+              authorization:
+                `Bearer ${jwt}`
+            }
+          }
+        );
+
+      const text =
+        await tcRes.text();
+
+      let data;
+
+      try {
+        data =
+          JSON.parse(text);
+      } catch {
+        data = {
+          raw: text
+        };
+      }
+
+      if (!tcRes.ok) {
+        return sendVapiOrSimple(
+          res,
+          toolCallId,
+          {
+            success: false,
+            order_id,
+            error:
+              `Track error ${tcRes.status}`,
+            data
+          },
+          200
+        );
+      }
+
+      const track =
+        data?.track ||
+        data;
+
+      const vehiclePosition =
+        track?.vehicle?.pos;
+
+      return sendVapiOrSimple(
+        res,
+        toolCallId,
+        {
+          success: true,
+          order_id,
+
+          tracking_available:
+            Array.isArray(
+              vehiclePosition
+            ) &&
+            vehiclePosition.length >= 2,
+
+          track
+        },
+        200
+      );
+    } catch (error) {
+      console.error(
+        "[TRACK BOOKING] failed",
+        {
+          orderId:
+            String(order_id),
+
+          message:
+            String(
+              error?.message ||
+              error
+            )
+        }
+      );
+
+      return sendVapiOrSimple(
+        res,
+        toolCallId,
+        {
+          success: false,
+          order_id,
+          error:
+            String(
+              error?.message ||
+              error
+            )
+        },
+        200
+      );
+    }
   }
-});
+);
 /**
  * =========================
  * /status-booking (by order_id OR caller_phone)
