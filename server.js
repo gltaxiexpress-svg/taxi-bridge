@@ -1956,88 +1956,110 @@ app.post("/status-booking", async (req, res) => {
       data;
 
     /*
-     * Parse the pickup ETA from the different
-     * response shapes returned by TaxiCaller.
-     */
-    let etaSeconds = null;
+ * Determine whether the driver has already
+ * arrived at the pickup location.
+ */
+const nodeReports =
+  Array.isArray(
+    order_status?.node_reports
+  )
+    ? order_status.node_reports
+    : [];
 
-    const nodeEtas =
-      order_status?.node_etas;
+const pickupReport =
+  nodeReports.find(
+    (node) => node?.seq === 0
+  ) || null;
 
-    if (
-      Array.isArray(nodeEtas) &&
-      nodeEtas.length > 0
-    ) {
-      const pickupEta =
-        nodeEtas.find(
-          (node) =>
-            node?.seq === 0
-        ) ||
-        nodeEtas[0];
+const pickupArrivedAt =
+  Number(
+    pickupReport?.times?.arrive || 0
+  );
 
-      const nowSec =
-        Math.floor(
-          Date.now() / 1000
-        );
+const pickupDepartedAt =
+  Number(
+    pickupReport?.times?.depart || 0
+  );
 
-      /*
-       * Case A:
-       * eta is already a duration in seconds.
-       */
-      if (
-        typeof pickupEta?.eta ===
-        "number"
-      ) {
-        etaSeconds =
-          Math.max(
-            0,
-            pickupEta.eta
-          );
-      }
+const jobState =
+  String(
+    order_status?.job?.state || ""
+  ).toLowerCase();
 
-      /*
-       * Case B:
-       * eta.arrive is a Unix timestamp.
-       */
-      else if (
-        typeof pickupEta?.eta
-          ?.arrive === "number"
-      ) {
-        etaSeconds =
-          Math.max(
-            0,
-            pickupEta.eta.arrive -
-              nowSec
-          );
-      }
+const driverAtPickup =
+  jobState === "waiting" &&
+  pickupArrivedAt > 0 &&
+  pickupDepartedAt === 0;
 
-      /*
-       * Case C:
-       * times.arrive is a Unix timestamp.
-       */
-      else if (
-        typeof pickupEta?.times
-          ?.arrive === "number"
-      ) {
-        etaSeconds =
-          Math.max(
-            0,
-            pickupEta.times.arrive -
-              nowSec
-          );
-      }
-    }
+/*
+ * Only seq 0 can be used as the pickup ETA.
+ * Never use another node as a fallback because
+ * seq 1 is normally the destination.
+ */
+const nodeEtas =
+  Array.isArray(
+    order_status?.node_etas
+  )
+    ? order_status.node_etas
+    : [];
 
-    const etaMinutes =
-      typeof etaSeconds === "number"
-        ? Math.max(
-            0,
-            Math.round(
-              etaSeconds / 60
-            )
-          )
-        : null;
+const pickupEta =
+  nodeEtas.find(
+    (node) => node?.seq === 0
+  ) || null;
 
+let etaSeconds = null;
+
+if (driverAtPickup) {
+  etaSeconds = 0;
+} else if (pickupEta) {
+  const nowSec =
+    Math.floor(
+      Date.now() / 1000
+    );
+
+  if (
+    typeof pickupEta?.eta ===
+    "number"
+  ) {
+    etaSeconds =
+      Math.max(
+        0,
+        pickupEta.eta
+      );
+  } else if (
+    typeof pickupEta?.eta
+      ?.arrive === "number"
+  ) {
+    etaSeconds =
+      Math.max(
+        0,
+        pickupEta.eta.arrive -
+          nowSec
+      );
+  } else if (
+    typeof pickupEta?.times
+      ?.arrive === "number"
+  ) {
+    etaSeconds =
+      Math.max(
+        0,
+        pickupEta.times.arrive -
+          nowSec
+      );
+  }
+}
+
+const etaMinutes =
+  typeof etaSeconds === "number"
+    ? Math.max(
+        0,
+        Math.round(
+          etaSeconds / 60
+        )
+      )
+    : null;
+    
     const hasDriver =
       Boolean(
         order_status?.resource
@@ -2051,24 +2073,32 @@ app.post("/status-booking", async (req, res) => {
       );
 
     return sendVapiOrSimple(
-      res,
-      toolCallId,
-      {
-        success: true,
-        order_id,
-        eta_seconds:
-          etaSeconds,
-        eta_minutes:
-          etaMinutes,
-        has_driver:
-          hasDriver,
-        has_vehicle:
-          hasVehicle,
-        status:
-          order_status
-      },
-      200
-    );
+  res,
+  toolCallId,
+  {
+    success: true,
+    order_id,
+    eta_seconds:
+      etaSeconds,
+    eta_minutes:
+      etaMinutes,
+    driver_at_pickup:
+      driverAtPickup,
+    job_state:
+      jobState,
+    pickup_arrived_at:
+      pickupArrivedAt > 0
+        ? pickupArrivedAt
+        : null,
+    has_driver:
+      hasDriver,
+    has_vehicle:
+      hasVehicle,
+    status:
+      order_status
+  },
+  200
+);
   } catch (error) {
     console.error(
       "[STATUS BOOKING] failed",
