@@ -14,7 +14,14 @@
  */
 
 import express from "express";
-import { createClient } from "@supabase/supabase-js";
+
+import {
+  createClient
+} from "@supabase/supabase-js";
+
+import {
+  randomUUID
+} from "node:crypto";
 console.log("BOOT:", new Date().toISOString());
 
 const app = express();
@@ -1438,6 +1445,7 @@ app.get("/routes-check", (_req, res) => {
   "/taxicaller/official-jwt-check",
   "/create-booking",
   "/create-scheduled-booking",
+  "/create-recurring-scheduled-bookings",
   "/current-eastern-time"
 ]
   });
@@ -2282,6 +2290,960 @@ app.post(
 
         booking_index_saved:
           bookingIndexSaved
+      },
+      200
+    );
+  }
+);
+/**
+ * =========================
+ * /create-recurring-scheduled-bookings
+ * =========================
+ * Creates five future bookings:
+ * next Monday through Friday at the same
+ * local America/New_York time.
+ */
+app.post(
+  "/create-recurring-scheduled-bookings",
+  async (req, res) => {
+    let body;
+
+    try {
+      body =
+        parseBodyOnce(req);
+    } catch (error) {
+      return res
+        .status(400)
+        .json({
+          ok: false,
+          error:
+            "INVALID_JSON_BODY",
+          message:
+            String(
+              error?.message ||
+              error
+            )
+        });
+    }
+
+    const {
+      toolCallId,
+      args
+    } = extractVapiToolCall(
+      body
+    );
+
+    const input =
+      toolCallId
+        ? args
+        : body;
+
+    const pickup_address =
+      String(
+        input?.pickup_address ||
+        ""
+      ).trim();
+
+    const destination_address =
+      String(
+        input?.destination_address ||
+        input?.dropoff_address ||
+        ""
+      ).trim();
+
+    const customer_phone =
+      String(
+        input?.customer_phone ||
+        input?.caller_phone ||
+        ""
+      ).trim();
+
+    const local_time =
+      String(
+        input?.local_time ||
+        ""
+      ).trim();
+
+    const timezone =
+      String(
+        input?.timezone ||
+        SCHEDULED_BOOKING_TIME_ZONE
+      ).trim();
+
+    const pattern =
+      String(
+        input?.pattern ||
+        "next_monday_through_friday"
+      ).trim();
+
+    const notes =
+      input?.notes != null
+        ? String(input.notes)
+        : "";
+
+    const vapiCallId =
+      String(
+        body?.message?.call?.id ||
+        input?.vapi_call_id ||
+        ""
+      ).trim();
+
+    if (
+      !pickup_address ||
+      !destination_address
+    ) {
+      return sendVapiOrSimple(
+        res,
+        toolCallId,
+        {
+          success: false,
+          error:
+            "Missing pickup_address or destination_address"
+        },
+        200
+      );
+    }
+
+    if (
+      !isLikelyE164(
+        customer_phone
+      )
+    ) {
+      return sendVapiOrSimple(
+        res,
+        toolCallId,
+        {
+          success: false,
+          error:
+            "customer_phone must be E.164"
+        },
+        200
+      );
+    }
+
+    if (
+      timezone !==
+      SCHEDULED_BOOKING_TIME_ZONE
+    ) {
+      return sendVapiOrSimple(
+        res,
+        toolCallId,
+        {
+          success: false,
+          error:
+            "timezone must be America/New_York"
+        },
+        200
+      );
+    }
+
+    if (
+      pattern !==
+      "next_monday_through_friday"
+    ) {
+      return sendVapiOrSimple(
+        res,
+        toolCallId,
+        {
+          success: false,
+          error:
+            "UNSUPPORTED_RECURRING_PATTERN"
+        },
+        200
+      );
+    }
+
+    let normalizedTime;
+    let schedules;
+
+    try {
+      normalizedTime =
+        parseLocalTimeHHMM(
+          local_time
+        ).normalized;
+
+      const easternClock =
+        getEasternClockContext();
+
+      const nextMonday =
+        getNextMondayDate(
+          easternClock.date
+        );
+
+      schedules =
+        Array.from(
+          {
+            length: 5
+          },
+          (_, index) => {
+            const localDate =
+              addDaysToIsoDate(
+                nextMonday,
+                index
+              );
+
+            return {
+              sequence:
+                index + 1,
+
+              ...zonedLocalDateTimeToUtc({
+                localDate,
+
+                localTime:
+                  normalizedTime,
+
+                timeZone:
+                  timezone
+              })
+            };
+          }
+        );
+
+      for (
+        const schedule
+        of schedules
+      ) {
+        const delayMs =
+          schedule.utcMs -
+          Date.now();
+
+        if (
+          delayMs <
+          MIN_SCHEDULE_NOTICE_MS
+        ) {
+          throw new Error(
+            "Every booking must be at least 15 minutes in the future"
+          );
+        }
+
+        if (
+          delayMs >
+          MAX_SCHEDULE_ADVANCE_MS
+        ) {
+          throw new Error(
+            "A booking cannot be more than 365 days in advance"
+          );
+        }
+      }
+    } catch (error) {
+      return sendVapiOrSimple(
+        res,
+        toolCallId,
+        {
+          success: false,
+          error:
+            String(
+              error?.message ||
+              error
+            )
+        },
+        200
+      );
+    }
+
+    console.log(
+      "[RECURRING BOOKING] input",
+      {
+        customer_phone:
+          maskPhone(
+            customer_phone
+          ),
+
+        startLocalDate:
+          schedules[0]
+            .localDate,
+
+        endLocalDate:
+          schedules[4]
+            .localDate,
+
+        localTime:
+          normalizedTime,
+
+        timezone,
+
+        requestedCount:
+          schedules.length,
+
+        hasPickupAddress:
+          Boolean(
+            pickup_address
+          ),
+
+        hasDestinationAddress:
+          Boolean(
+            destination_address
+          )
+      }
+    );
+
+    /*
+     * Preflight every date before creating
+     * the first TaxiCaller order.
+     */
+    try {
+      const supabase =
+        getSupabaseAdmin();
+
+      const duplicateWindowMs =
+        5 * 60 * 1000;
+
+      const rangeStart =
+        new Date(
+          schedules[0].utcMs -
+          duplicateWindowMs
+        ).toISOString();
+
+      const rangeEnd =
+        new Date(
+          schedules[
+            schedules.length - 1
+          ].utcMs +
+          duplicateWindowMs
+        ).toISOString();
+
+      const {
+        data: existingRows,
+        error:
+          existingError
+      } = await supabase
+        .from("booking_index")
+        .select(
+          [
+            "order_id",
+            "scheduled_at",
+            "status"
+          ].join(",")
+        )
+        .eq(
+          "customer_phone_e164",
+          customer_phone
+        )
+        .eq(
+          "booking_type",
+          "scheduled"
+        )
+        .neq(
+          "status",
+          "cancelled"
+        )
+        .gte(
+          "scheduled_at",
+          rangeStart
+        )
+        .lte(
+          "scheduled_at",
+          rangeEnd
+        );
+
+      if (existingError) {
+        throw existingError;
+      }
+
+      const existing =
+        Array.isArray(
+          existingRows
+        )
+          ? existingRows
+          : [];
+
+      const conflictDates =
+        schedules
+          .filter(
+            (schedule) =>
+              existing.some(
+                (row) => {
+                  const existingMs =
+                    Date.parse(
+                      row.scheduled_at
+                    );
+
+                  return (
+                    Number.isFinite(
+                      existingMs
+                    ) &&
+                    Math.abs(
+                      existingMs -
+                      schedule.utcMs
+                    ) <=
+                      duplicateWindowMs
+                  );
+                }
+              )
+          )
+          .map(
+            (schedule) =>
+              schedule.localDate
+          );
+
+      if (
+        conflictDates.length > 0
+      ) {
+        return sendVapiOrSimple(
+          res,
+          toolCallId,
+          {
+            success: false,
+
+            error:
+              "DUPLICATE_RECURRING_BOOKING",
+
+            message:
+              "One or more bookings already exist near the requested times.",
+
+            conflict_local_dates:
+              conflictDates
+          },
+          200
+        );
+      }
+    } catch (error) {
+      console.error(
+        "[RECURRING BOOKING] duplicate preflight failed",
+        {
+          phone:
+            maskPhone(
+              customer_phone
+            ),
+
+          message:
+            String(
+              error?.message ||
+              error
+            )
+        }
+      );
+
+      return sendVapiOrSimple(
+        res,
+        toolCallId,
+        {
+          success: false,
+          error:
+            "Recurring booking lookup unavailable"
+        },
+        200
+      );
+    }
+
+    /*
+     * Geocode and calculate the route once.
+     * The same validated route is reused for
+     * all five TaxiCaller orders.
+     */
+    let pickup;
+    let destination;
+    let route;
+    let jwt;
+
+    try {
+      requireOfficialEnv();
+      requireEnv(
+        "GOOGLE_MAPS_API_KEY"
+      );
+
+      [
+        pickup,
+        destination
+      ] = await Promise.all([
+        geocode(
+          pickup_address
+        ),
+
+        geocode(
+          destination_address
+        )
+      ]);
+
+      route =
+        await directions(
+          pickup,
+          destination
+        );
+
+      jwt =
+        await getOfficialTaxiCallerJwt();
+    } catch (error) {
+      console.error(
+        "[RECURRING BOOKING] preparation failed",
+        {
+          phone:
+            maskPhone(
+              customer_phone
+            ),
+
+          message:
+            String(
+              error?.message ||
+              error
+            )
+        }
+      );
+
+      return sendVapiOrSimple(
+        res,
+        toolCallId,
+        {
+          success: false,
+          error:
+            "Recurring booking preparation failed"
+        },
+        200
+      );
+    }
+
+    const seriesId =
+      randomUUID();
+
+    const seriesTotal =
+      schedules.length;
+
+    const createdBookings =
+      [];
+
+    let failure = null;
+
+    const bookerUrl =
+      joinUrl(
+        TAXICALLER_OFFICIAL_API_BASE_URL,
+        "/api/v1/booker/order"
+      );
+
+    for (
+      const schedule
+      of schedules
+    ) {
+      let bookingId = null;
+
+      try {
+        const payload =
+          buildOfficialBookerOrderPayload({
+            pickup,
+
+            dropoff:
+              destination,
+
+            customerPhone:
+              customer_phone,
+
+            notes
+          });
+
+        payload.order.route
+          .nodes[0]
+          .times.arrive.target =
+            schedule.unixSeconds;
+
+        payload.order.route
+          .nodes[0]
+          .times.arrive.latest =
+            0;
+
+        payload.order.route
+          .meta.dist =
+            route.dist;
+
+        payload.order.route
+          .meta.est_dur =
+            route.edur;
+
+        payload.order.route
+          .legs[0]
+          .meta.dist =
+            route.dist;
+
+        payload.order.route
+          .legs[0]
+          .meta.est_dur =
+            route.edur;
+
+        payload.order.route
+          .legs[0]
+          .pts =
+            route.pts;
+
+        console.log(
+          "[RECURRING BOOKER] request",
+          {
+            seriesId,
+
+            sequence:
+              schedule.sequence,
+
+            total:
+              seriesTotal,
+
+            customer_phone:
+              maskPhone(
+                customer_phone
+              ),
+
+            scheduledAt:
+              schedule.iso
+          }
+        );
+
+        const response =
+          await fetch(
+            bookerUrl,
+            {
+              method: "POST",
+
+              headers: {
+                "content-type":
+                  "application/json",
+
+                accept:
+                  "application/json",
+
+                authorization:
+                  `Bearer ${jwt}`
+              },
+
+              body:
+                JSON.stringify(
+                  payload
+                )
+            }
+          );
+
+        const text =
+          await response.text();
+
+        let data = {};
+
+        try {
+          data =
+            JSON.parse(text);
+        } catch {
+          data = {};
+        }
+
+        console.log(
+          "[RECURRING BOOKER] response",
+          {
+            seriesId,
+
+            sequence:
+              schedule.sequence,
+
+            status:
+              response.status,
+
+            ok:
+              response.ok
+          }
+        );
+
+        if (!response.ok) {
+          throw new Error(
+            `TaxiCaller order error ${response.status}`
+          );
+        }
+
+        bookingId =
+          data?.order?.order_id ??
+          null;
+
+        if (!bookingId) {
+          throw new Error(
+            "TaxiCaller response did not include order_id"
+          );
+        }
+      } catch (error) {
+        failure = {
+          stage:
+            "taxicaller_create",
+
+          sequence:
+            schedule.sequence,
+
+          local_date:
+            schedule.localDate,
+
+          message:
+            String(
+              error?.message ||
+              error
+            )
+        };
+
+        console.error(
+          "[RECURRING BOOKER] creation failed",
+          {
+            seriesId,
+
+            sequence:
+              schedule.sequence,
+
+            message:
+              failure.message
+          }
+        );
+
+        break;
+      }
+
+      /*
+       * TaxiCaller already created this order.
+       * Save it before creating the next one.
+       */
+      try {
+        const nowIso =
+          new Date().toISOString();
+
+        const supabase =
+          getSupabaseAdmin();
+
+        const {
+          error
+        } = await supabase
+          .from("booking_index")
+          .upsert(
+            {
+              customer_phone_e164:
+                customer_phone,
+
+              order_id:
+                String(
+                  bookingId
+                ),
+
+              vapi_call_id:
+                vapiCallId ||
+                null,
+
+              tool_call_id:
+                toolCallId ||
+                null,
+
+              pickup_lat:
+                pickup.lat,
+
+              pickup_lon:
+                pickup.lon,
+
+              booking_type:
+                "scheduled",
+
+              scheduled_at:
+                schedule.iso,
+
+              timezone,
+
+              status:
+                "scheduled",
+
+              dispatch_status:
+                "scheduled_pending_dispatch",
+
+              series_id:
+                seriesId,
+
+              series_sequence:
+                schedule.sequence,
+
+              series_total:
+                seriesTotal,
+
+              source:
+                "vapi_sarah",
+
+              last_synced_at:
+                nowIso,
+
+              updated_at:
+                nowIso
+            },
+            {
+              onConflict:
+                "order_id",
+
+              ignoreDuplicates:
+                false
+            }
+          );
+
+        if (error) {
+          throw error;
+        }
+
+        createdBookings.push({
+          booking_id:
+            String(
+              bookingId
+            ),
+
+          sequence:
+            schedule.sequence,
+
+          local_date:
+            schedule.localDate,
+
+          local_time:
+            schedule.localTime,
+
+          scheduled_at:
+            schedule.iso,
+
+          booking_index_saved:
+            true
+        });
+      } catch (error) {
+        createdBookings.push({
+          booking_id:
+            String(
+              bookingId
+            ),
+
+          sequence:
+            schedule.sequence,
+
+          local_date:
+            schedule.localDate,
+
+          local_time:
+            schedule.localTime,
+
+          scheduled_at:
+            schedule.iso,
+
+          booking_index_saved:
+            false
+        });
+
+        failure = {
+          stage:
+            "booking_index_save",
+
+          sequence:
+            schedule.sequence,
+
+          local_date:
+            schedule.localDate,
+
+          message:
+            String(
+              error?.message ||
+              error
+            )
+        };
+
+        console.error(
+          "[RECURRING BOOKING] index save failed",
+          {
+            seriesId,
+
+            sequence:
+              schedule.sequence,
+
+            orderId:
+              String(
+                bookingId
+              ),
+
+            message:
+              failure.message
+          }
+        );
+
+        /*
+         * Stop here. Do not create more orders
+         * without a persistent record.
+         */
+        break;
+      }
+    }
+
+    const complete =
+      createdBookings.length ===
+        seriesTotal &&
+      failure === null;
+
+    const partialSuccess =
+      createdBookings.length > 0 &&
+      !complete;
+
+    console.log(
+      "[RECURRING BOOKING] completed",
+      {
+        seriesId,
+
+        requestedCount:
+          seriesTotal,
+
+        createdCount:
+          createdBookings.length,
+
+        complete,
+
+        partialSuccess
+      }
+    );
+
+    return sendVapiOrSimple(
+      res,
+      toolCallId,
+      {
+        success:
+          complete,
+
+        partial_success:
+          partialSuccess,
+
+        series_id:
+          seriesId,
+
+        pattern:
+          "next_monday_through_friday",
+
+        requested_count:
+          seriesTotal,
+
+        created_count:
+          createdBookings.length,
+
+        start_local_date:
+          schedules[0]
+            .localDate,
+
+        end_local_date:
+          schedules[
+            schedules.length - 1
+          ].localDate,
+
+        local_time:
+          normalizedTime,
+
+        timezone,
+
+        auto_dispatch_started:
+          false,
+
+        dispatch_status:
+          complete
+            ? "scheduled_pending_dispatch"
+            : "partial_series_requires_review",
+
+        bookings:
+          createdBookings,
+
+        error:
+          failure
+            ? {
+                stage:
+                  failure.stage,
+
+                sequence:
+                  failure.sequence,
+
+                local_date:
+                  failure.local_date,
+
+                message:
+                  failure.message
+              }
+            : null
       },
       200
     );
@@ -4523,6 +5485,339 @@ function getEasternClockContext() {
       "America/New_York"
   };
 }
+function parseLocalTimeHHMM(
+  localTime
+) {
+  const raw =
+    String(
+      localTime || ""
+    ).trim();
+
+  const match =
+    /^([01]\d|2[0-3]):([0-5]\d)$/
+      .exec(raw);
+
+  if (!match) {
+    throw new Error(
+      "local_time must use 24-hour HH:mm format"
+    );
+  }
+
+  return {
+    hour:
+      Number(match[1]),
+
+    minute:
+      Number(match[2]),
+
+    normalized:
+      `${match[1]}:${match[2]}`
+  };
+}
+
+function addDaysToIsoDate(
+  isoDate,
+  days
+) {
+  const match =
+    /^(\d{4})-(\d{2})-(\d{2})$/
+      .exec(
+        String(
+          isoDate || ""
+        )
+      );
+
+  if (!match) {
+    throw new Error(
+      "Invalid ISO calendar date"
+    );
+  }
+
+  const date =
+    new Date(
+      Date.UTC(
+        Number(match[1]),
+        Number(match[2]) - 1,
+        Number(match[3])
+      )
+    );
+
+  date.setUTCDate(
+    date.getUTCDate() +
+    Number(days)
+  );
+
+  return date
+    .toISOString()
+    .slice(0, 10);
+}
+
+function getNextMondayDate(
+  currentEasternDate
+) {
+  const match =
+    /^(\d{4})-(\d{2})-(\d{2})$/
+      .exec(
+        String(
+          currentEasternDate ||
+          ""
+        )
+      );
+
+  if (!match) {
+    throw new Error(
+      "Invalid current Eastern date"
+    );
+  }
+
+  const currentDate =
+    new Date(
+      Date.UTC(
+        Number(match[1]),
+        Number(match[2]) - 1,
+        Number(match[3])
+      )
+    );
+
+  const currentWeekday =
+    currentDate.getUTCDay();
+
+  /*
+   * JavaScript weekdays:
+   * Sunday = 0
+   * Monday = 1
+   *
+   * "Next Monday" always means a future
+   * Monday. If today is Monday, use the
+   * Monday seven days later.
+   */
+  let daysUntilMonday =
+    (8 - currentWeekday) % 7;
+
+  if (daysUntilMonday === 0) {
+    daysUntilMonday = 7;
+  }
+
+  return addDaysToIsoDate(
+    currentEasternDate,
+    daysUntilMonday
+  );
+}
+
+function zonedLocalDateTimeToUtc({
+  localDate,
+  localTime,
+  timeZone
+}) {
+  const dateMatch =
+    /^(\d{4})-(\d{2})-(\d{2})$/
+      .exec(
+        String(
+          localDate || ""
+        )
+      );
+
+  if (!dateMatch) {
+    throw new Error(
+      "localDate must use YYYY-MM-DD"
+    );
+  }
+
+  const parsedTime =
+    parseLocalTimeHHMM(
+      localTime
+    );
+
+  const targetParts = {
+    year:
+      Number(dateMatch[1]),
+
+    month:
+      Number(dateMatch[2]),
+
+    day:
+      Number(dateMatch[3]),
+
+    hour:
+      parsedTime.hour,
+
+    minute:
+      parsedTime.minute,
+
+    second:
+      0
+  };
+
+  const targetAsUtc =
+    Date.UTC(
+      targetParts.year,
+      targetParts.month - 1,
+      targetParts.day,
+      targetParts.hour,
+      targetParts.minute,
+      targetParts.second
+    );
+
+  const formatter =
+    new Intl.DateTimeFormat(
+      "en-CA",
+      {
+        timeZone,
+
+        year:
+          "numeric",
+
+        month:
+          "2-digit",
+
+        day:
+          "2-digit",
+
+        hour:
+          "2-digit",
+
+        minute:
+          "2-digit",
+
+        second:
+          "2-digit",
+
+        hourCycle:
+          "h23"
+      }
+    );
+
+  const getDisplayedParts = (
+    timestampMs
+  ) => {
+    const parts =
+      Object.fromEntries(
+        formatter
+          .formatToParts(
+            new Date(
+              timestampMs
+            )
+          )
+          .map(
+            (part) => [
+              part.type,
+              part.value
+            ]
+          )
+      );
+
+    return {
+      year:
+        Number(parts.year),
+
+      month:
+        Number(parts.month),
+
+      day:
+        Number(parts.day),
+
+      hour:
+        Number(parts.hour),
+
+      minute:
+        Number(parts.minute),
+
+      second:
+        Number(parts.second)
+    };
+  };
+
+  /*
+   * Start with the local components interpreted
+   * as UTC, then iteratively correct them until
+   * Intl displays the desired local components
+   * in America/New_York.
+   */
+  let candidateMs =
+    targetAsUtc;
+
+  for (
+    let attempt = 0;
+    attempt < 4;
+    attempt += 1
+  ) {
+    const displayed =
+      getDisplayedParts(
+        candidateMs
+      );
+
+    const displayedAsUtc =
+      Date.UTC(
+        displayed.year,
+        displayed.month - 1,
+        displayed.day,
+        displayed.hour,
+        displayed.minute,
+        displayed.second
+      );
+
+    const correctionMs =
+      targetAsUtc -
+      displayedAsUtc;
+
+    candidateMs +=
+      correctionMs;
+
+    if (
+      correctionMs === 0
+    ) {
+      break;
+    }
+  }
+
+  const verified =
+    getDisplayedParts(
+      candidateMs
+    );
+
+  const matchesRequestedTime =
+    verified.year ===
+      targetParts.year &&
+    verified.month ===
+      targetParts.month &&
+    verified.day ===
+      targetParts.day &&
+    verified.hour ===
+      targetParts.hour &&
+    verified.minute ===
+      targetParts.minute;
+
+  if (
+    !matchesRequestedTime
+  ) {
+    throw new Error(
+      "The requested local time is invalid in America/New_York"
+    );
+  }
+
+  return {
+    utcMs:
+      candidateMs,
+
+    iso:
+      new Date(
+        candidateMs
+      ).toISOString(),
+
+    unixSeconds:
+      Math.floor(
+        candidateMs / 1000
+      ),
+
+    localDate,
+
+    localTime:
+      parsedTime.normalized,
+
+    timezone:
+      timeZone
+  };
+}
 /**
  * =========================
  * /current-eastern-time
@@ -4585,175 +5880,61 @@ app.post(
  * =========================
  * /vapi/assistant-request
  * =========================
- * Precarga las direcciones recientes antes de iniciar Sarah.
+ * Selects Sarah for inbound calls.
  */
 app.post(
   "/vapi/assistant-request",
   requireProbeSecret,
-  async (req, res) => {
+  (req, res) => {
     let body;
 
     try {
-      body = parseBodyOnce(req);
-    } catch (error) {
-      return res.status(400).json({
-        error:
-          "INVALID_JSON_BODY"
-      });
+      body =
+        parseBodyOnce(req);
+    } catch {
+      return res
+        .status(400)
+        .json({
+          error:
+            "INVALID_JSON_BODY"
+        });
     }
 
     if (
       body?.message?.type !==
       "assistant-request"
     ) {
-      return res.status(400).json({
-        error:
-          "Expected assistant-request"
-      });
+      return res
+        .status(400)
+        .json({
+          error:
+            "Expected assistant-request"
+        });
     }
 
-    const assistantId = String(
-      process.env
-        .SARAH_ASSISTANT_ID ||
-      ""
-    ).trim();
+    const assistantId =
+      String(
+        process.env
+          .SARAH_ASSISTANT_ID ||
+        ""
+      ).trim();
 
     if (!assistantId) {
-      return res.status(500).json({
-        error:
-          "Missing SARAH_ASSISTANT_ID"
+      return res
+        .status(500)
+        .json({
+          error:
+            "Missing SARAH_ASSISTANT_ID"
+        });
+    }
+
+    return res
+      .status(200)
+      .json({
+        assistantId
       });
-    }
-
-    const callerPhone = String(
-      body?.message?.call
-        ?.customer?.number ||
-      body?.message?.customer
-        ?.number ||
-      ""
-    ).trim();
-
-    let memory = {
-      success: true,
-      found: false,
-      recent_addresses: []
-    };
-
-    if (
-      isLikelyE164(callerPhone)
-    ) {
-      const controller =
-        new AbortController();
-
-      const timeout =
-        setTimeout(
-          () =>
-            controller.abort(),
-          1500
-        );
-
-      try {
-        const memoryResponse =
-          await fetch(
-            "https://taxi-bridge.onrender.com/customer-memory",
-            {
-              method: "POST",
-
-              headers: {
-                "content-type":
-                  "application/json",
-
-                "x-probe-secret":
-                  PROBE_SECRET
-              },
-
-              body:
-                JSON.stringify({
-                  caller_phone:
-                    callerPhone
-                }),
-
-              signal:
-                controller.signal
-            }
-          );
-
-        if (memoryResponse.ok) {
-          const memoryResult =
-            await memoryResponse.json();
-
-          memory = {
-            success:
-              memoryResult
-                ?.success === true,
-
-            found:
-              memoryResult
-                ?.found === true,
-
-            recent_addresses:
-              Array.isArray(
-                memoryResult
-                  ?.recent_addresses
-              )
-                ? memoryResult
-                    .recent_addresses
-                    .slice(0, 8)
-                : []
-          };
-        }
-      } catch (error) {
-        console.warn(
-          "[ASSISTANT REQUEST] memory preload unavailable",
-          {
-            message:
-              error?.name ===
-              "AbortError"
-                ? "timeout"
-                : String(
-                    error?.message ||
-                    error
-                  )
-          }
-        );
-      } finally {
-        clearTimeout(timeout);
-      }
-    }
-       const easternClock =
-      getEasternClockContext();
-
-    return res.status(200).json({
-      assistantId,
-
-      assistantOverrides: {
-        variableValues: {
-          preloaded_memory_found:
-            String(
-              memory.found === true
-            ),
-
-          preloaded_recent_addresses_json:
-            JSON.stringify(
-              memory
-                .recent_addresses ||
-              []
-            ),
-
-          current_eastern_date:
-            easternClock.date,
-
-          current_eastern_time:
-            easternClock.time,
-
-          current_eastern_timezone:
-            easternClock.timezone
-        }
-      }
-    });
   }
 );
-
 /**
  * =========================
  * START SERVER
