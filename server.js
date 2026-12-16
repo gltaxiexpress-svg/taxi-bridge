@@ -2299,9 +2299,9 @@ app.post(
  * =========================
  * /create-recurring-scheduled-bookings
  * =========================
- * Creates five future bookings:
- * next Monday through Friday at the same
- * local America/New_York time.
+ * Creates five consecutive future bookings
+ * beginning on the next requested weekday,
+ * all at the same America/New_York local time.
  */
 app.post(
   "/create-recurring-scheduled-bookings",
@@ -2370,11 +2370,36 @@ app.post(
         SCHEDULED_BOOKING_TIME_ZONE
       ).trim();
 
-    const pattern =
-      String(
-        input?.pattern ||
-        "next_monday_through_friday"
-      ).trim();
+    const requestedPattern =
+  String(
+    input?.pattern ||
+    "next_five_consecutive_days"
+  )
+    .trim()
+    .toLowerCase();
+
+const pattern =
+  requestedPattern ===
+    "next_monday_through_friday"
+      ? "next_five_consecutive_days"
+      : requestedPattern;
+
+const start_weekday =
+  requestedPattern ===
+    "next_monday_through_friday"
+      ? "monday"
+      : String(
+          input?.start_weekday ||
+          ""
+        )
+          .trim()
+          .toLowerCase();
+
+const consecutive_days =
+  Number(
+    input?.consecutive_days ??
+    5
+  );
 
     const notes =
       input?.notes != null
@@ -2438,21 +2463,54 @@ app.post(
     }
 
     if (
-      pattern !==
-      "next_monday_through_friday"
-    ) {
-      return sendVapiOrSimple(
-        res,
-        toolCallId,
-        {
-          success: false,
-          error:
-            "UNSUPPORTED_RECURRING_PATTERN"
-        },
-        200
-      );
-    }
+  pattern !==
+  "next_five_consecutive_days"
+) {
+  return sendVapiOrSimple(
+    res,
+    toolCallId,
+    {
+      success: false,
+      error:
+        "UNSUPPORTED_RECURRING_PATTERN"
+    },
+    200
+  );
+}
 
+if (
+  consecutive_days !== 5
+) {
+  return sendVapiOrSimple(
+    res,
+    toolCallId,
+    {
+      success: false,
+      error:
+        "consecutive_days must be exactly 5"
+    },
+    200
+  );
+}
+
+if (
+  !Object.prototype
+    .hasOwnProperty.call(
+      WEEKDAY_TO_INDEX,
+      start_weekday
+    )
+) {
+  return sendVapiOrSimple(
+    res,
+    toolCallId,
+    {
+      success: false,
+      error:
+        "Invalid start_weekday"
+    },
+    200
+  );
+}
     let normalizedTime;
     let schedules;
 
@@ -2465,22 +2523,24 @@ app.post(
       const easternClock =
         getEasternClockContext();
 
-      const nextMonday =
-        getNextMondayDate(
-          easternClock.date
-        );
+      const firstLocalDate =
+  getNextWeekdayDate(
+    easternClock.date,
+    start_weekday
+  );
 
-      schedules =
-        Array.from(
-          {
-            length: 5
-          },
-          (_, index) => {
-            const localDate =
-              addDaysToIsoDate(
-                nextMonday,
-                index
-              );
+schedules =
+  Array.from(
+    {
+      length:
+        consecutive_days
+    },
+    (_, index) => {
+      const localDate =
+        addDaysToIsoDate(
+          firstLocalDate,
+          index
+        );
 
             return {
               sequence:
@@ -3194,8 +3254,11 @@ app.post(
         series_id:
           seriesId,
 
-        pattern:
-          "next_monday_through_friday",
+        pattern,
+
+start_weekday,
+
+consecutive_days,
 
         requested_count:
           seriesTotal,
@@ -5552,8 +5615,20 @@ function addDaysToIsoDate(
     .slice(0, 10);
 }
 
-function getNextMondayDate(
-  currentEasternDate
+const WEEKDAY_TO_INDEX =
+  Object.freeze({
+    sunday: 0,
+    monday: 1,
+    tuesday: 2,
+    wednesday: 3,
+    thursday: 4,
+    friday: 5,
+    saturday: 6
+  });
+
+function getNextWeekdayDate(
+  currentEasternDate,
+  startWeekday
 ) {
   const match =
     /^(\d{4})-(\d{2})-(\d{2})$/
@@ -5570,6 +5645,25 @@ function getNextMondayDate(
     );
   }
 
+  const weekday =
+    String(
+      startWeekday || ""
+    )
+      .trim()
+      .toLowerCase();
+
+  if (
+    !Object.prototype
+      .hasOwnProperty.call(
+        WEEKDAY_TO_INDEX,
+        weekday
+      )
+  ) {
+    throw new Error(
+      "Invalid start_weekday"
+    );
+  }
+
   const currentDate =
     new Date(
       Date.UTC(
@@ -5582,25 +5676,30 @@ function getNextMondayDate(
   const currentWeekday =
     currentDate.getUTCDay();
 
-  /*
-   * JavaScript weekdays:
-   * Sunday = 0
-   * Monday = 1
-   *
-   * "Next Monday" always means a future
-   * Monday. If today is Monday, use the
-   * Monday seven days later.
-   */
-  let daysUntilMonday =
-    (8 - currentWeekday) % 7;
+  const targetWeekday =
+    WEEKDAY_TO_INDEX[
+      weekday
+    ];
 
-  if (daysUntilMonday === 0) {
-    daysUntilMonday = 7;
+  /*
+   * Always choose the next future occurrence.
+   * If today is the requested weekday,
+   * choose that weekday seven days later.
+   */
+  let daysUntilTarget =
+    (
+      targetWeekday -
+      currentWeekday +
+      7
+    ) % 7;
+
+  if (daysUntilTarget === 0) {
+    daysUntilTarget = 7;
   }
 
   return addDaysToIsoDate(
     currentEasternDate,
-    daysUntilMonday
+    daysUntilTarget
   );
 }
 
