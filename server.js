@@ -4468,6 +4468,60 @@ app.post(
     }
   }
 );
+function getEasternClockContext() {
+  const parts =
+    new Intl.DateTimeFormat(
+      "en-CA",
+      {
+        timeZone:
+          "America/New_York",
+
+        year:
+          "numeric",
+
+        month:
+          "2-digit",
+
+        day:
+          "2-digit",
+
+        hour:
+          "2-digit",
+
+        minute:
+          "2-digit",
+
+        second:
+          "2-digit",
+
+        hourCycle:
+          "h23"
+      }
+    ).formatToParts(
+      new Date()
+    );
+
+  const values =
+    Object.fromEntries(
+      parts.map(
+        (part) => [
+          part.type,
+          part.value
+        ]
+      )
+    );
+
+  return {
+    date:
+      `${values.year}-${values.month}-${values.day}`,
+
+    time:
+      `${values.hour}:${values.minute}:${values.second}`,
+
+    timezone:
+      "America/New_York"
+  };
+}
 /**
  * =========================
  * /vapi/assistant-request
@@ -4607,6 +4661,8 @@ app.post(
         clearTimeout(timeout);
       }
     }
+       const easternClock =
+      getEasternClockContext();
 
     return res.status(200).json({
       assistantId,
@@ -4623,12 +4679,22 @@ app.post(
               memory
                 .recent_addresses ||
               []
-            )
+            ),
+
+          current_eastern_date:
+            easternClock.date,
+
+          current_eastern_time:
+            easternClock.time,
+
+          current_eastern_timezone:
+            easternClock.timezone
         }
       }
     });
   }
 );
+
 /**
  * =========================
  * START SERVER
