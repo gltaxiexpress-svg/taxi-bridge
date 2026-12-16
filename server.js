@@ -10,6 +10,7 @@
  * - Google geocode + directions
  * - Official JWT via GET /api/v1/jwt/for-key
  * - Booker order via POST /api/v1/booker/order
+ * - Create Schedule Booking
  */
 
 import express from "express";
@@ -435,6 +436,103 @@ let officialJwtCache = { token: null, expiresAtMs: 0 };
 
 const lastOrderByPhone = new Map(); // phone -> { orderId, createdAtMs }
 const LAST_ORDER_TTL_MS = 60 * 60 * 1000; // 60 minutes
+const SCHEDULED_BOOKING_TIME_ZONE =
+  "America/New_York";
+
+const MIN_SCHEDULE_NOTICE_MS =
+  15 * 60 * 1000;
+
+const MAX_SCHEDULE_ADVANCE_MS =
+  365 * 24 * 60 * 60 * 1000;
+
+function parseScheduledBookingTime({
+  scheduledAt,
+  timeZone
+}) {
+  const raw =
+    String(
+      scheduledAt || ""
+    ).trim();
+
+  const zone =
+    String(
+      timeZone || ""
+    ).trim();
+
+  if (
+    zone !==
+    SCHEDULED_BOOKING_TIME_ZONE
+  ) {
+    throw new Error(
+      "timezone must be America/New_York"
+    );
+  }
+
+  /*
+   * Require an explicit UTC offset or Z.
+   * Examples:
+   * 2026-12-20T09:30:00-05:00
+   * 2026-07-20T09:30:00-04:00
+   * 2026-12-20T14:30:00Z
+   */
+  const isoWithOffset =
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/;
+
+  if (
+    !isoWithOffset.test(raw)
+  ) {
+    throw new Error(
+      "scheduled_at must be ISO 8601 with an explicit UTC offset"
+    );
+  }
+
+  const scheduledAtMs =
+    Date.parse(raw);
+
+  if (
+    !Number.isFinite(
+      scheduledAtMs
+    )
+  ) {
+    throw new Error(
+      "scheduled_at is invalid"
+    );
+  }
+
+  const delayMs =
+    scheduledAtMs -
+    Date.now();
+
+  if (
+    delayMs <
+    MIN_SCHEDULE_NOTICE_MS
+  ) {
+    throw new Error(
+      "Scheduled bookings require at least 15 minutes notice"
+    );
+  }
+
+  if (
+    delayMs >
+    MAX_SCHEDULE_ADVANCE_MS
+  ) {
+    throw new Error(
+      "Scheduled bookings cannot be more than 365 days in advance"
+    );
+  }
+
+  return {
+    scheduledAtIso:
+      new Date(
+        scheduledAtMs
+      ).toISOString(),
+
+    scheduledUnixSeconds:
+      Math.floor(
+        scheduledAtMs / 1000
+      )
+  };
+}
 
 async function getRecentBookingFromIndex(
   customerPhone
@@ -1048,6 +1146,234 @@ async function createBookerOrderOfficial({ pickup_address, destination_address, 
 };
   }
 }
+async function createScheduledBookerOrderOfficial({
+  pickup_address,
+  destination_address,
+  customer_phone,
+  scheduledUnixSeconds,
+  notes = ""
+}) {
+  requireOfficialEnv();
+  requireEnv(
+    "GOOGLE_MAPS_API_KEY"
+  );
+
+  const phone =
+    String(
+      customer_phone || ""
+    ).trim();
+
+  if (
+    !isLikelyE164(phone)
+  ) {
+    return {
+      success: false,
+      error:
+        "customer_phone must be E.164"
+    };
+  }
+
+  const pickupAddress =
+    String(
+      pickup_address || ""
+    ).trim();
+
+  const destinationAddress =
+    String(
+      destination_address || ""
+    ).trim();
+
+  if (
+    !pickupAddress ||
+    !destinationAddress
+  ) {
+    return {
+      success: false,
+      error:
+        "Missing pickup_address or destination_address"
+    };
+  }
+
+  const [
+    pickup,
+    destination
+  ] = await Promise.all([
+    geocode(pickupAddress),
+    geocode(destinationAddress)
+  ]);
+
+  const route =
+    await directions(
+      pickup,
+      destination
+    );
+
+  const jwt =
+    await getOfficialTaxiCallerJwt();
+
+  const payload =
+    buildOfficialBookerOrderPayload({
+      pickup,
+      dropoff:
+        destination,
+      customerPhone:
+        phone,
+      notes
+    });
+
+  /*
+   * TaxiCaller uses Unix seconds for
+   * the scheduled pickup target.
+   */
+  payload.order.route.nodes[0]
+    .times.arrive.target =
+      scheduledUnixSeconds;
+
+  payload.order.route.nodes[0]
+    .times.arrive.latest = 0;
+
+  payload.order.route.meta.dist =
+    route.dist;
+
+  payload.order.route.meta.est_dur =
+    route.edur;
+
+  payload.order.route.legs[0]
+    .meta.dist =
+      route.dist;
+
+  payload.order.route.legs[0]
+    .meta.est_dur =
+      route.edur;
+
+  payload.order.route.legs[0].pts =
+    route.pts;
+
+  const url = joinUrl(
+    TAXICALLER_OFFICIAL_API_BASE_URL,
+    "/api/v1/booker/order"
+  );
+
+  console.log(
+    "[SCHEDULED BOOKER] request",
+    {
+      method:
+        "POST",
+
+      endpoint:
+        url,
+
+      customer_phone:
+        maskPhone(phone),
+
+      companyId:
+        TAXICALLER_COMPANY_ID,
+
+      scheduledUnixSeconds,
+
+      routeDistanceMeters:
+        route.dist,
+
+      routeDurationSeconds:
+        route.edur
+    }
+  );
+
+  const response =
+    await fetch(
+      url,
+      {
+        method: "POST",
+
+        headers: {
+          "content-type":
+            "application/json",
+
+          accept:
+            "application/json",
+
+          authorization:
+            `Bearer ${jwt}`
+        },
+
+        body:
+          JSON.stringify(
+            payload
+          )
+      }
+    );
+
+  const text =
+    await response.text();
+
+  console.log(
+    "[SCHEDULED BOOKER] response",
+    {
+      status:
+        response.status,
+
+      ok:
+        response.ok
+    }
+  );
+
+  let data;
+
+  try {
+    data =
+      JSON.parse(text);
+  } catch {
+    data = {};
+  }
+
+  if (!response.ok) {
+    return {
+      success: false,
+      error:
+        `Scheduled Booker order error ${response.status}`
+    };
+  }
+
+  const bookingId =
+    data?.order?.order_id ??
+    null;
+
+  if (!bookingId) {
+    return {
+      success: false,
+      error:
+        "TaxiCaller response did not include order_id"
+    };
+  }
+
+  /*
+   * Do not call Auto Dispatch here.
+   * This is a future reservation.
+   */
+  return {
+    success: true,
+
+    booking_id:
+      String(bookingId),
+
+    pickup: {
+      lat:
+        pickup.lat,
+
+      lng:
+        pickup.lon
+    },
+
+    auto_dispatch_started:
+      false,
+
+    dispatch_status:
+      "scheduled_pending_dispatch",
+
+    eta_minutes:
+      null
+  };
+}
 /**
  * =========================
  * ROUTES
@@ -1106,11 +1432,12 @@ app.get("/routes-check", (_req, res) => {
 },
     
     routes: [
-      "/routes-check",
-      "/memory-health",
-      "/customer-memory",
-      "/taxicaller/official-jwt-check",
-      "/create-booking"
+  "/routes-check",
+  "/memory-health",
+  "/customer-memory",
+  "/taxicaller/official-jwt-check",
+  "/create-booking",
+  "/create-scheduled-booking"
     ]
   });
 });
@@ -1450,6 +1777,515 @@ app.post("/create-booking", async (req, res) => {
     200
   );
 });
+/**
+ * =========================
+ * /create-scheduled-booking
+ * =========================
+ * Creates a future TaxiCaller booking.
+ *
+ * Required:
+ * - pickup_address
+ * - destination_address
+ * - customer_phone
+ * - scheduled_at
+ *
+ * Optional:
+ * - timezone
+ * - notes
+ */
+app.post(
+  "/create-scheduled-booking",
+  async (req, res) => {
+    let body;
+
+    try {
+      body =
+        parseBodyOnce(req);
+    } catch (error) {
+      return res
+        .status(400)
+        .json({
+          ok: false,
+          error:
+            "INVALID_JSON_BODY",
+          message:
+            String(
+              error?.message ||
+              error
+            )
+        });
+    }
+
+    const {
+      toolCallId,
+      args
+    } = extractVapiToolCall(
+      body
+    );
+
+    const input =
+      toolCallId
+        ? args
+        : body;
+
+    const pickup_address =
+      String(
+        input?.pickup_address ||
+        ""
+      ).trim();
+
+    const destination_address =
+      String(
+        input?.destination_address ||
+        input?.dropoff_address ||
+        ""
+      ).trim();
+
+    const customer_phone =
+      String(
+        input?.customer_phone ||
+        input?.caller_phone ||
+        ""
+      ).trim();
+
+    const scheduled_at =
+      String(
+        input?.scheduled_at ||
+        ""
+      ).trim();
+
+    const timezone =
+      String(
+        input?.timezone ||
+        SCHEDULED_BOOKING_TIME_ZONE
+      ).trim();
+
+    const notes =
+      input?.notes != null
+        ? String(input.notes)
+        : "";
+
+    const vapiCallId =
+      String(
+        body?.message?.call?.id ||
+        input?.vapi_call_id ||
+        ""
+      ).trim();
+
+    if (
+      !pickup_address ||
+      !destination_address
+    ) {
+      return sendVapiOrSimple(
+        res,
+        toolCallId,
+        {
+          success: false,
+          error:
+            "Missing pickup_address or destination_address"
+        },
+        200
+      );
+    }
+
+    if (
+      !isLikelyE164(
+        customer_phone
+      )
+    ) {
+      return sendVapiOrSimple(
+        res,
+        toolCallId,
+        {
+          success: false,
+          error:
+            "customer_phone must be E.164"
+        },
+        200
+      );
+    }
+
+    let schedule;
+
+    try {
+      schedule =
+        parseScheduledBookingTime({
+          scheduledAt:
+            scheduled_at,
+
+          timeZone:
+            timezone
+        });
+    } catch (error) {
+      return sendVapiOrSimple(
+        res,
+        toolCallId,
+        {
+          success: false,
+          error:
+            String(
+              error?.message ||
+              error
+            )
+        },
+        200
+      );
+    }
+
+    console.log(
+      "[/create-scheduled-booking] input",
+      {
+        hasPickupAddress:
+          Boolean(
+            pickup_address
+          ),
+
+        hasDestinationAddress:
+          Boolean(
+            destination_address
+          ),
+
+        customer_phone:
+          maskPhone(
+            customer_phone
+          ),
+
+        scheduledAt:
+          schedule
+            .scheduledAtIso,
+
+        timezone,
+
+        notesLen:
+          notes.length,
+
+        hasToolCallId:
+          Boolean(
+            toolCallId
+          )
+      }
+    );
+
+    /*
+     * Prevent a duplicate future booking
+     * around the same scheduled time.
+     */
+    try {
+      const supabase =
+        getSupabaseAdmin();
+
+      const duplicateWindowMs =
+        5 * 60 * 1000;
+
+      const duplicateStart =
+        new Date(
+          Date.parse(
+            schedule
+              .scheduledAtIso
+          ) -
+          duplicateWindowMs
+        ).toISOString();
+
+      const duplicateEnd =
+        new Date(
+          Date.parse(
+            schedule
+              .scheduledAtIso
+          ) +
+          duplicateWindowMs
+        ).toISOString();
+
+      const {
+        data: duplicate,
+        error:
+          duplicateError
+      } = await supabase
+        .from("booking_index")
+        .select(
+          [
+            "order_id",
+            "scheduled_at",
+            "status"
+          ].join(",")
+        )
+        .eq(
+          "customer_phone_e164",
+          customer_phone
+        )
+        .eq(
+          "booking_type",
+          "scheduled"
+        )
+        .neq(
+          "status",
+          "cancelled"
+        )
+        .gte(
+          "scheduled_at",
+          duplicateStart
+        )
+        .lte(
+          "scheduled_at",
+          duplicateEnd
+        )
+        .limit(1)
+        .maybeSingle();
+
+      if (duplicateError) {
+        throw duplicateError;
+      }
+
+      if (duplicate?.order_id) {
+        return sendVapiOrSimple(
+          res,
+          toolCallId,
+          {
+            success: false,
+            error:
+              "DUPLICATE_SCHEDULED_BOOKING",
+            message:
+              "A scheduled booking already exists near this time."
+          },
+          200
+        );
+      }
+    } catch (error) {
+      console.error(
+        "[SCHEDULED BOOKING] duplicate check failed",
+        {
+          phone:
+            maskPhone(
+              customer_phone
+            ),
+
+          message:
+            String(
+              error?.message ||
+              error
+            )
+        }
+      );
+
+      return sendVapiOrSimple(
+        res,
+        toolCallId,
+        {
+          success: false,
+          error:
+            "Scheduled booking lookup unavailable"
+        },
+        200
+      );
+    }
+
+    let result;
+
+    try {
+      result =
+        await createScheduledBookerOrderOfficial({
+          pickup_address,
+          destination_address,
+          customer_phone,
+
+          scheduledUnixSeconds:
+            schedule
+              .scheduledUnixSeconds,
+
+          notes
+        });
+    } catch (error) {
+      console.error(
+        "[CREATE SCHEDULED BOOKING] failed",
+        {
+          phone:
+            maskPhone(
+              customer_phone
+            ),
+
+          message:
+            String(
+              error?.message ||
+              error
+            )
+        }
+      );
+
+      result = {
+        success: false,
+        error:
+          "Scheduled booking service unavailable"
+      };
+    }
+
+    if (!result.success) {
+      return sendVapiOrSimple(
+        res,
+        toolCallId,
+        result,
+        200
+      );
+    }
+
+    /*
+     * TaxiCaller already created the booking.
+     * A Supabase failure must never trigger
+     * another TaxiCaller booking attempt.
+     */
+    let bookingIndexSaved =
+      false;
+
+    try {
+      const nowIso =
+        new Date().toISOString();
+
+      const supabase =
+        getSupabaseAdmin();
+
+      const {
+        error
+      } = await supabase
+        .from("booking_index")
+        .upsert(
+          {
+            customer_phone_e164:
+              customer_phone,
+
+            order_id:
+              result.booking_id,
+
+            vapi_call_id:
+              vapiCallId ||
+              null,
+
+            tool_call_id:
+              toolCallId ||
+              null,
+
+            pickup_lat:
+              result.pickup.lat,
+
+            pickup_lon:
+              result.pickup.lng,
+
+            booking_type:
+              "scheduled",
+
+            scheduled_at:
+              schedule
+                .scheduledAtIso,
+
+            timezone,
+
+            status:
+              "scheduled",
+
+            dispatch_status:
+              result
+                .dispatch_status,
+
+            source:
+              "vapi_sarah",
+
+            last_synced_at:
+              nowIso,
+
+            updated_at:
+              nowIso
+          },
+          {
+            onConflict:
+              "order_id",
+
+            ignoreDuplicates:
+              false
+          }
+        );
+
+      if (error) {
+        throw error;
+      }
+
+      bookingIndexSaved =
+        true;
+
+      console.log(
+        "[BOOKING INDEX] scheduled booking saved",
+        {
+          phone:
+            maskPhone(
+              customer_phone
+            ),
+
+          orderId:
+            String(
+              result.booking_id
+            ),
+
+          scheduledAt:
+            schedule
+              .scheduledAtIso,
+
+          timezone
+        }
+      );
+    } catch (error) {
+      console.error(
+        "[BOOKING INDEX] scheduled save failed",
+        {
+          phone:
+            maskPhone(
+              customer_phone
+            ),
+
+          orderId:
+            String(
+              result.booking_id
+            ),
+
+          message:
+            String(
+              error?.message ||
+              error
+            )
+        }
+      );
+    }
+
+    return sendVapiOrSimple(
+      res,
+      toolCallId,
+      {
+        success: true,
+
+        booking_id:
+          result.booking_id,
+
+        booking_type:
+          "scheduled",
+
+        scheduled_at:
+          schedule
+            .scheduledAtIso,
+
+        timezone,
+
+        auto_dispatch_started:
+          false,
+
+        dispatch_status:
+          result
+            .dispatch_status,
+
+        eta_minutes:
+          null,
+
+        booking_index_saved:
+          bookingIndexSaved
+      },
+      200
+    );
+  }
+);
 /**
  * =========================
  * /cancel-booking
