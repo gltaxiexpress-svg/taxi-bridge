@@ -1437,8 +1437,9 @@ app.get("/routes-check", (_req, res) => {
   "/customer-memory",
   "/taxicaller/official-jwt-check",
   "/create-booking",
-  "/create-scheduled-booking"
-    ]
+  "/create-scheduled-booking",
+  "/current-eastern-time"
+]
   });
 });
 
@@ -4522,6 +4523,64 @@ function getEasternClockContext() {
       "America/New_York"
   };
 }
+/**
+ * =========================
+ * /current-eastern-time
+ * =========================
+ * Returns the authoritative current date
+ * and time for America/New_York.
+ */
+app.post(
+  "/current-eastern-time",
+  (req, res) => {
+    let body;
+
+    try {
+      body =
+        parseBodyOnce(req);
+    } catch (error) {
+      return res
+        .status(400)
+        .json({
+          ok: false,
+          error:
+            "INVALID_JSON_BODY",
+          message:
+            String(
+              error?.message ||
+              error
+            )
+        });
+    }
+
+    const {
+      toolCallId
+    } = extractVapiToolCall(
+      body
+    );
+
+    const easternClock =
+      getEasternClockContext();
+
+    return sendVapiOrSimple(
+      res,
+      toolCallId,
+      {
+        success: true,
+
+        current_local_date:
+          easternClock.date,
+
+        current_local_time:
+          easternClock.time,
+
+        timezone:
+          easternClock.timezone
+      },
+      200
+    );
+  }
+);
 /**
  * =========================
  * /vapi/assistant-request
