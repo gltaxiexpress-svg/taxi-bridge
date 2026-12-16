@@ -3074,8 +3074,9 @@ schedules =
                 null,
 
               tool_call_id:
-                toolCallId ||
-                null,
+  schedule.sequence === 1
+    ? toolCallId || null
+    : null,
 
               pickup_lat:
                 pickup.lat,
