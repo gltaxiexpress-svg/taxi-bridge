@@ -476,6 +476,10 @@ async function getRecentBookingFromIndex(
   "customer_phone_e164",
   phone
 )
+.eq(
+  "booking_type",
+  "immediate"
+)
 .neq(
   "status",
   "cancelled"
