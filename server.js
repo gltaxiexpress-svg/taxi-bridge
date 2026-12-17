@@ -1741,7 +1741,8 @@ app.get("/routes-check", (_req, res) => {
   "/create-recurring-scheduled-bookings",
   "/current-eastern-time",
   "/list-upcoming-bookings",
-  "/cancel-upcoming-bookings,
+  "/cancel-upcoming-bookings",
+  "/cancel-booking"
 ]
   });
 });
