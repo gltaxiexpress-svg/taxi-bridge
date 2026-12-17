@@ -844,6 +844,143 @@ async function getOfficialTaxiCallerJwt() {
     ttlSeconds: TAXICALLER_OFFICIAL_JWT_TTL_SECONDS
   });
 }
+async function getLiveTaxiCallerOrderState({
+  orderId,
+  jwt
+}) {
+  if (!orderId) {
+    throw new Error(
+      "Missing TaxiCaller order ID"
+    );
+  }
+
+  if (!jwt) {
+    throw new Error(
+      "Missing TaxiCaller JWT"
+    );
+  }
+
+  const url =
+    joinUrl(
+      TAXICALLER_OFFICIAL_API_BASE_URL,
+      `/api/v1/booker/order/${encodeURIComponent(
+        orderId
+      )}/status`
+    );
+
+  const response =
+    await fetch(
+      url,
+      {
+        method: "GET",
+
+        headers: {
+          accept:
+            "application/json",
+
+          authorization:
+            `Bearer ${jwt}`
+        }
+      }
+    );
+
+  const text =
+    await response.text();
+
+  let data = {};
+
+  if (text) {
+    try {
+      data =
+        JSON.parse(text);
+    } catch {
+      throw new Error(
+        "TaxiCaller returned invalid status JSON"
+      );
+    }
+  }
+
+  if (!response.ok) {
+    const providerErrors =
+      Array.isArray(
+        data?.errors
+      )
+        ? data.errors
+        : [];
+
+    const inaccessible =
+      providerErrors.some(
+        (providerError) =>
+          String(
+            providerError?.err_msg ||
+            ""
+          )
+            .toLowerCase()
+            .includes(
+              "not allowed to access order"
+            )
+      );
+
+    if (inaccessible) {
+      return {
+        live_verified:
+          true,
+
+        active:
+          false,
+
+        state:
+          "not_accessible",
+
+        order_id:
+          String(orderId)
+      };
+    }
+
+    throw new Error(
+      `TaxiCaller live status failed with HTTP ${response.status}`
+    );
+  }
+
+  const orderStatus =
+    data?.order_status ||
+    data;
+
+  const jobState =
+    String(
+      orderStatus?.job?.state ||
+      ""
+    )
+      .trim()
+      .toLowerCase();
+
+  const inactiveStates =
+    new Set([
+      "cancelled",
+      "canceled",
+      "deleted",
+      "completed",
+      "finished",
+      "closed"
+    ]);
+
+  return {
+    live_verified:
+      true,
+
+    active:
+      !inactiveStates.has(
+        jobState
+      ),
+
+    state:
+      jobState ||
+      "available",
+
+    order_id:
+      String(orderId)
+  };
+}
 /**
  * =========================
  * OFFICIAL AUTO ASSIGN
@@ -3479,13 +3616,184 @@ app.post(
         throw error;
       }
 
-      const rows =
+            const rows =
         Array.isArray(data)
           ? data
           : [];
 
+      /*
+       * Verify every Supabase candidate directly
+       * against TaxiCaller before reporting it.
+       */
+      let liveChecks;
+
+      try {
+        const jwt =
+          await getOfficialTaxiCallerJwt();
+
+        liveChecks =
+          await Promise.all(
+            rows.map(
+              async (row) => ({
+                row,
+
+                live:
+                  await getLiveTaxiCallerOrderState({
+                    orderId:
+                      row.order_id,
+
+                    jwt
+                  })
+              })
+            )
+          );
+      } catch (error) {
+        console.error(
+          "[UPCOMING BOOKINGS] live verification failed",
+          {
+            phone:
+              maskPhone(
+                customer_phone
+              ),
+
+            message:
+              String(
+                error?.message ||
+                error
+              )
+          }
+        );
+
+        return sendVapiOrSimple(
+          res,
+          toolCallId,
+          {
+            success: false,
+
+            found: false,
+
+            live_verified:
+              false,
+
+            error:
+              "LIVE_TAXICALLER_VERIFICATION_FAILED"
+          },
+          200
+        );
+      }
+
+      const activeChecks =
+        liveChecks.filter(
+          (check) =>
+            check.live.active ===
+            true
+        );
+
+      const inactiveChecks =
+        liveChecks.filter(
+          (check) =>
+            check.live.active ===
+            false
+        );
+
+      /*
+       * Synchronize deleted or inaccessible
+       * TaxiCaller orders back to Supabase.
+       */
+      if (
+        BOOKING_INDEX_WRITE_ENABLED &&
+        inactiveChecks.length > 0
+      ) {
+        try {
+          const nowIso =
+            new Date().toISOString();
+
+          const inactiveOrderIds =
+            inactiveChecks.map(
+              (check) =>
+                String(
+                  check.row.order_id
+                )
+            );
+
+          const {
+            error:
+              synchronizationError
+          } = await supabase
+            .from(
+              "booking_index"
+            )
+            .update({
+              status:
+                "cancelled",
+
+              dispatch_status:
+                "taxicaller_not_accessible",
+
+              cancelled_at:
+                nowIso,
+
+              last_synced_at:
+                nowIso,
+
+              updated_at:
+                nowIso
+            })
+            .in(
+              "order_id",
+              inactiveOrderIds
+            );
+
+          if (
+            synchronizationError
+          ) {
+            throw synchronizationError;
+          }
+
+          console.log(
+            "[UPCOMING BOOKINGS] inactive orders synchronized",
+            {
+              phone:
+                maskPhone(
+                  customer_phone
+                ),
+
+              count:
+                inactiveOrderIds.length
+            }
+          );
+        } catch (error) {
+          /*
+           * TaxiCaller verification succeeded.
+           * A Supabase synchronization failure
+           * must not make Sarah report stale data.
+           */
+          console.error(
+            "[UPCOMING BOOKINGS] inactive synchronization failed",
+            {
+              phone:
+                maskPhone(
+                  customer_phone
+                ),
+
+              message:
+                String(
+                  error?.message ||
+                  error
+                )
+            }
+          );
+        }
+      }
+
+      const activeRows =
+        activeChecks.map(
+          (check) =>
+            check.row
+        );
+
       const bookings =
-        rows.map(
+        activeRows.map(
           (row) => {
             const local =
               formatScheduledDateTime({
@@ -3639,13 +3947,25 @@ app.post(
         res,
         toolCallId,
         {
-          success: true,
+                    success: true,
+
+          live_verified:
+            true,
 
           found:
             bookings.length > 0,
 
           customer_phone:
             customer_phone,
+
+          checked_count:
+            liveChecks.length,
+
+          active_count:
+            activeChecks.length,
+
+          cancelled_or_missing_count:
+            inactiveChecks.length,
 
           total_count:
             bookings.length,
