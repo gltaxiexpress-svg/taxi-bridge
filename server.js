@@ -347,19 +347,60 @@ function requireProbeSecret(
   res,
   next
 ) {
-  if (!PROBE_SECRET) {
+  const expected = String(
+    PROBE_SECRET || ""
+  ).trim();
+
+  if (!expected) {
     return res.status(500).json({
       ok: false,
-      error:
-        "Missing env var: PROBE_SECRET"
+      error: "Missing env var: PROBE_SECRET"
     });
   }
 
-  const got = String(
+  // Accept the custom Vapi header or standard Authorization header.
+  // Also tolerate an optional Bearer prefix without weakening validation.
+  const xProbeSecret = String(
     req.header("x-probe-secret") || ""
+  ).trim();
+
+  const authorization = String(
+    req.header("authorization") || ""
+  ).trim();
+
+  const rawCredential =
+    xProbeSecret || authorization;
+
+  const received = rawCredential
+    .replace(/^Bearer\s+/i, "")
+    .trim();
+
+  const expectedBuffer = Buffer.from(
+    expected,
+    "utf8"
   );
 
-  if (got !== PROBE_SECRET) {
+  const receivedBuffer = Buffer.from(
+    received,
+    "utf8"
+  );
+
+  const valid =
+    expectedBuffer.length === receivedBuffer.length &&
+    require("crypto").timingSafeEqual(
+      expectedBuffer,
+      receivedBuffer
+    );
+
+  if (!valid) {
+    // Safe diagnostics: logs only header presence, never its value.
+    console.warn("[requireProbeSecret] Unauthorized", {
+      hasXProbeSecret: Boolean(xProbeSecret),
+      hasAuthorization: Boolean(authorization),
+      xProbeHasBearerPrefix: /^Bearer\s+/i.test(xProbeSecret),
+      authorizationHasBearerPrefix: /^Bearer\s+/i.test(authorization)
+    });
+
     return res.status(401).json({
       ok: false,
       error: "Unauthorized"
