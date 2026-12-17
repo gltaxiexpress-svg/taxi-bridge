@@ -981,6 +981,162 @@ async function getLiveTaxiCallerOrderState({
       String(orderId)
   };
 }
+async function cancelTaxiCallerOrderOfficial({
+  orderId,
+  jwt,
+  reason = ""
+}) {
+  if (!orderId) {
+    throw new Error(
+      "Missing TaxiCaller order ID"
+    );
+  }
+
+  if (!jwt) {
+    throw new Error(
+      "Missing TaxiCaller JWT"
+    );
+  }
+
+  const url =
+    joinUrl(
+      TAXICALLER_OFFICIAL_API_BASE_URL,
+      `/api/v1/booker/order/${encodeURIComponent(
+        orderId
+      )}/cancel`
+    );
+
+  console.log(
+    "[OFFICIAL CANCEL] request",
+    {
+      orderId:
+        String(orderId),
+
+      hasReason:
+        Boolean(
+          String(reason || "")
+            .trim()
+        )
+    }
+  );
+
+  const response =
+    await fetch(
+      url,
+      {
+        method: "POST",
+
+        headers: {
+          "content-type":
+            "application/json",
+
+          accept:
+            "application/json",
+
+          authorization:
+            `Bearer ${jwt}`
+        },
+
+        body:
+          JSON.stringify({
+            reason:
+              String(
+                reason || ""
+              )
+                .trim()
+                .slice(
+                  0,
+                  500
+                )
+          })
+      }
+    );
+
+  const text =
+    await response.text();
+
+  let data = {};
+
+  if (text) {
+    try {
+      data =
+        JSON.parse(text);
+    } catch {
+      throw new Error(
+        "TaxiCaller returned invalid cancellation JSON"
+      );
+    }
+  }
+
+  if (!response.ok) {
+    const providerErrors =
+      Array.isArray(
+        data?.errors
+      )
+        ? data.errors
+        : [];
+
+    const alreadyInaccessible =
+      providerErrors.some(
+        (providerError) =>
+          String(
+            providerError?.err_msg ||
+            ""
+          )
+            .toLowerCase()
+            .includes(
+              "not allowed to access order"
+            )
+      );
+
+    /*
+     * An inaccessible order is already absent
+     * from the active TaxiCaller view.
+     * Treat cancellation as idempotently complete.
+     */
+    if (alreadyInaccessible) {
+      return {
+        success:
+          true,
+
+        cancelled:
+          false,
+
+        already_inactive:
+          true,
+
+        order_id:
+          String(orderId)
+      };
+    }
+
+    throw new Error(
+      `TaxiCaller cancellation failed with HTTP ${response.status}`
+    );
+  }
+
+  console.log(
+    "[OFFICIAL CANCEL] completed",
+    {
+      orderId:
+        String(orderId)
+    }
+  );
+
+  return {
+    success:
+      true,
+
+    cancelled:
+      true,
+
+    already_inactive:
+      false,
+
+    order_id:
+      String(orderId)
+  };
+}
 /**
  * =========================
  * OFFICIAL AUTO ASSIGN
@@ -1585,6 +1741,7 @@ app.get("/routes-check", (_req, res) => {
   "/create-recurring-scheduled-bookings",
   "/current-eastern-time",
   "/list-upcoming-bookings",
+  "/cancel-upcoming-bookings,
 ]
   });
 });
@@ -4009,6 +4166,680 @@ app.post(
 
           error:
             "Upcoming booking lookup unavailable"
+        },
+        200
+      );
+    }
+  }
+);
+/**
+ * =========================
+ * /cancel-upcoming-bookings
+ * =========================
+ * Cancels one future booking or every
+ * active future booking in one series.
+ *
+ * Protected by x-probe-secret.
+ */
+app.post(
+  "/cancel-upcoming-bookings",
+  requireProbeSecret,
+  async (req, res) => {
+    let body;
+
+    try {
+      body =
+        parseBodyOnce(req);
+    } catch (error) {
+      return res
+        .status(400)
+        .json({
+          ok: false,
+
+          error:
+            "INVALID_JSON_BODY",
+
+          message:
+            String(
+              error?.message ||
+              error
+            )
+        });
+    }
+
+    const {
+      toolCallId,
+      args
+    } = extractVapiToolCall(
+      body
+    );
+
+    const input =
+      toolCallId
+        ? args
+        : body;
+
+    const customer_phone =
+      String(
+        input?.customer_phone ||
+        input?.caller_phone ||
+        ""
+      ).trim();
+
+    const scope =
+      String(
+        input?.scope ||
+        ""
+      )
+        .trim()
+        .toLowerCase();
+
+    const booking_id =
+      String(
+        input?.booking_id ||
+        input?.order_id ||
+        ""
+      ).trim();
+
+    const series_id =
+      String(
+        input?.series_id ||
+        ""
+      ).trim();
+
+    const confirmed =
+      input?.confirmed ===
+      true;
+
+    const reason =
+      String(
+        input?.reason ||
+        "Requested by customer"
+      )
+        .trim()
+        .slice(
+          0,
+          500
+        );
+
+    if (
+      !isLikelyE164(
+        customer_phone
+      )
+    ) {
+      return sendVapiOrSimple(
+        res,
+        toolCallId,
+        {
+          success: false,
+
+          error:
+            "customer_phone must be E.164"
+        },
+        200
+      );
+    }
+
+    if (!confirmed) {
+      return sendVapiOrSimple(
+        res,
+        toolCallId,
+        {
+          success: false,
+
+          confirmation_required:
+            true,
+
+          error:
+            "EXPLICIT_CONFIRMATION_REQUIRED"
+        },
+        200
+      );
+    }
+
+    if (
+      scope !==
+        "single_booking" &&
+      scope !==
+        "entire_series"
+    ) {
+      return sendVapiOrSimple(
+        res,
+        toolCallId,
+        {
+          success: false,
+
+          error:
+            "scope must be single_booking or entire_series"
+        },
+        200
+      );
+    }
+
+    if (
+      scope ===
+        "single_booking" &&
+      !booking_id
+    ) {
+      return sendVapiOrSimple(
+        res,
+        toolCallId,
+        {
+          success: false,
+
+          error:
+            "booking_id is required for single_booking"
+        },
+        200
+      );
+    }
+
+    if (
+      scope ===
+        "entire_series" &&
+      !series_id
+    ) {
+      return sendVapiOrSimple(
+        res,
+        toolCallId,
+        {
+          success: false,
+
+          error:
+            "series_id is required for entire_series"
+        },
+        200
+      );
+    }
+
+    if (
+      !BOOKING_INDEX_READ_ENABLED
+    ) {
+      return sendVapiOrSimple(
+        res,
+        toolCallId,
+        {
+          success: false,
+
+          error:
+            "BOOKING_INDEX_READ_DISABLED"
+        },
+        200
+      );
+    }
+
+    try {
+      const nowIso =
+        new Date().toISOString();
+
+      const supabase =
+        getSupabaseAdmin();
+
+      /*
+       * Every cancellation target must belong
+       * to the caller's phone number.
+       */
+      let query =
+        supabase
+          .from(
+            "booking_index"
+          )
+          .select(
+            [
+              "order_id",
+              "scheduled_at",
+              "timezone",
+              "status",
+              "dispatch_status",
+              "series_id",
+              "series_sequence",
+              "series_total"
+            ].join(",")
+          )
+          .eq(
+            "customer_phone_e164",
+            customer_phone
+          )
+          .eq(
+            "booking_type",
+            "scheduled"
+          )
+          .neq(
+            "status",
+            "cancelled"
+          )
+          .gte(
+            "scheduled_at",
+            nowIso
+          )
+          .order(
+            "scheduled_at",
+            {
+              ascending: true
+            }
+          );
+
+      if (
+        scope ===
+        "single_booking"
+      ) {
+        query =
+          query
+            .eq(
+              "order_id",
+              booking_id
+            )
+            .limit(1);
+      } else {
+        query =
+          query.eq(
+            "series_id",
+            series_id
+          );
+      }
+
+      const {
+        data,
+        error
+      } = await query;
+
+      if (error) {
+        throw error;
+      }
+
+      const matchingRows =
+        Array.isArray(data)
+          ? data
+          : [];
+
+      if (
+        matchingRows.length === 0
+      ) {
+        return sendVapiOrSimple(
+          res,
+          toolCallId,
+          {
+            success: true,
+
+            found: false,
+
+            scope,
+
+            cancelled_count:
+              0,
+
+            already_inactive_count:
+              0,
+
+            failed_count:
+              0,
+
+            message:
+              "NO_ACTIVE_MATCHING_BOOKINGS"
+          },
+          200
+        );
+      }
+
+      const jwt =
+        await getOfficialTaxiCallerJwt();
+
+      const cancelledBookings =
+        [];
+
+      const alreadyInactiveBookings =
+        [];
+
+      const failedBookings =
+        [];
+
+      const synchronizeInactiveRow =
+        async ({
+          orderId,
+          dispatchStatus
+        }) => {
+          if (
+            !BOOKING_INDEX_WRITE_ENABLED
+          ) {
+            return false;
+          }
+
+          const synchronizedAt =
+            new Date().toISOString();
+
+          const {
+            error:
+              updateError
+          } = await supabase
+            .from(
+              "booking_index"
+            )
+            .update({
+              status:
+                "cancelled",
+
+              dispatch_status:
+                dispatchStatus,
+
+              cancelled_at:
+                synchronizedAt,
+
+              last_synced_at:
+                synchronizedAt,
+
+              updated_at:
+                synchronizedAt
+            })
+            .eq(
+              "customer_phone_e164",
+              customer_phone
+            )
+            .eq(
+              "order_id",
+              String(orderId)
+            );
+
+          if (updateError) {
+            throw updateError;
+          }
+
+          return true;
+        };
+
+      /*
+       * Process sequentially to avoid sending a
+       * cancellation burst to TaxiCaller.
+       */
+      for (
+        const row
+        of matchingRows
+      ) {
+        const orderId =
+          String(
+            row.order_id
+          );
+
+        let local;
+
+        try {
+          local =
+            formatScheduledDateTime({
+              scheduledAt:
+                row.scheduled_at,
+
+              timeZone:
+                row.timezone ||
+                SCHEDULED_BOOKING_TIME_ZONE
+            });
+
+          const live =
+            await getLiveTaxiCallerOrderState({
+              orderId,
+              jwt
+            });
+
+          if (!live.active) {
+            let bookingIndexUpdated =
+              false;
+
+            try {
+              bookingIndexUpdated =
+                await synchronizeInactiveRow({
+                  orderId,
+
+                  dispatchStatus:
+                    "taxicaller_not_accessible"
+                });
+            } catch (error) {
+              console.error(
+                "[UPCOMING CANCEL] inactive synchronization failed",
+                {
+                  orderId,
+
+                  message:
+                    String(
+                      error?.message ||
+                      error
+                    )
+                }
+              );
+            }
+
+            alreadyInactiveBookings.push({
+              booking_id:
+                orderId,
+
+              local_date:
+                local.local_date,
+
+              local_time:
+                local.local_time,
+
+              local_weekday:
+                local.local_weekday,
+
+              booking_index_updated:
+                bookingIndexUpdated
+            });
+
+            continue;
+          }
+
+          const cancellation =
+            await cancelTaxiCallerOrderOfficial({
+              orderId,
+              jwt,
+              reason
+            });
+
+          let bookingIndexUpdated =
+            false;
+
+          try {
+            bookingIndexUpdated =
+              await synchronizeInactiveRow({
+                orderId,
+
+                dispatchStatus:
+                  cancellation
+                    .already_inactive
+                      ? "taxicaller_not_accessible"
+                      : "cancelled_by_customer"
+              });
+          } catch (error) {
+            console.error(
+              "[UPCOMING CANCEL] Supabase update failed",
+              {
+                orderId,
+
+                message:
+                  String(
+                    error?.message ||
+                    error
+                  )
+              }
+            );
+          }
+
+          if (
+            cancellation
+              .already_inactive
+          ) {
+            alreadyInactiveBookings.push({
+              booking_id:
+                orderId,
+
+              local_date:
+                local.local_date,
+
+              local_time:
+                local.local_time,
+
+              local_weekday:
+                local.local_weekday,
+
+              booking_index_updated:
+                bookingIndexUpdated
+            });
+          } else {
+            cancelledBookings.push({
+              booking_id:
+                orderId,
+
+              local_date:
+                local.local_date,
+
+              local_time:
+                local.local_time,
+
+              local_weekday:
+                local.local_weekday,
+
+              provider_confirmed:
+                true,
+
+              booking_index_updated:
+                bookingIndexUpdated
+            });
+          }
+        } catch (error) {
+          failedBookings.push({
+            booking_id:
+              orderId,
+
+            local_date:
+              local?.local_date ||
+              null,
+
+            local_time:
+              local?.local_time ||
+              null,
+
+            error:
+              String(
+                error?.message ||
+                error
+              )
+          });
+
+          console.error(
+            "[UPCOMING CANCEL] booking failed",
+            {
+              orderId,
+
+              message:
+                String(
+                  error?.message ||
+                  error
+                )
+            }
+          );
+        }
+      }
+
+      const cancelledCount =
+        cancelledBookings.length;
+
+      const alreadyInactiveCount =
+        alreadyInactiveBookings.length;
+
+      const failedCount =
+        failedBookings.length;
+
+      const success =
+        failedCount === 0;
+
+      const partialSuccess =
+        failedCount > 0 &&
+        (
+          cancelledCount > 0 ||
+          alreadyInactiveCount > 0
+        );
+
+      console.log(
+        "[UPCOMING CANCEL] completed",
+        {
+          phone:
+            maskPhone(
+              customer_phone
+            ),
+
+          scope,
+
+          requestedCount:
+            matchingRows.length,
+
+          cancelledCount,
+
+          alreadyInactiveCount,
+
+          failedCount
+        }
+      );
+
+      return sendVapiOrSimple(
+        res,
+        toolCallId,
+        {
+          success,
+
+          partial_success:
+            partialSuccess,
+
+          found: true,
+
+          scope,
+
+          requested_count:
+            matchingRows.length,
+
+          cancelled_count:
+            cancelledCount,
+
+          already_inactive_count:
+            alreadyInactiveCount,
+
+          failed_count:
+            failedCount,
+
+          cancelled_bookings:
+            cancelledBookings,
+
+          already_inactive_bookings:
+            alreadyInactiveBookings,
+
+          failed_bookings:
+            failedBookings
+        },
+        200
+      );
+    } catch (error) {
+      console.error(
+        "[UPCOMING CANCEL] failed",
+        {
+          phone:
+            maskPhone(
+              customer_phone
+            ),
+
+          scope,
+
+          message:
+            String(
+              error?.message ||
+              error
+            )
+        }
+      );
+
+      return sendVapiOrSimple(
+        res,
+        toolCallId,
+        {
+          success: false,
+
+          error:
+            "UPCOMING_CANCELLATION_UNAVAILABLE"
         },
         200
       );
