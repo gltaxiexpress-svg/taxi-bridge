@@ -1446,7 +1446,8 @@ app.get("/routes-check", (_req, res) => {
   "/create-booking",
   "/create-scheduled-booking",
   "/create-recurring-scheduled-bookings",
-  "/current-eastern-time"
+  "/current-eastern-time",
+  "/list-upcoming-bookings",
 ]
   });
 });
@@ -3311,6 +3312,387 @@ consecutive_days,
       },
       200
     );
+  }
+);
+/**
+ * =========================
+ * /list-upcoming-bookings
+ * =========================
+ * Read-only lookup of active future
+ * scheduled bookings for one caller.
+ */
+app.post(
+  "/list-upcoming-bookings",
+  async (req, res) => {
+    let body;
+
+    try {
+      body =
+        parseBodyOnce(req);
+    } catch (error) {
+      return res
+        .status(400)
+        .json({
+          ok: false,
+
+          error:
+            "INVALID_JSON_BODY",
+
+          message:
+            String(
+              error?.message ||
+              error
+            )
+        });
+    }
+
+    const {
+      toolCallId,
+      args
+    } = extractVapiToolCall(
+      body
+    );
+
+    const input =
+      toolCallId
+        ? args
+        : body;
+
+    const customer_phone =
+      String(
+        input?.customer_phone ||
+        input?.caller_phone ||
+        ""
+      ).trim();
+
+    const requestedLimit =
+      Number(
+        input?.max_results ||
+        20
+      );
+
+    const maxResults =
+      Number.isFinite(
+        requestedLimit
+      )
+        ? Math.max(
+            1,
+            Math.min(
+              50,
+              Math.floor(
+                requestedLimit
+              )
+            )
+          )
+        : 20;
+
+    if (
+      !isLikelyE164(
+        customer_phone
+      )
+    ) {
+      return sendVapiOrSimple(
+        res,
+        toolCallId,
+        {
+          success: false,
+          found: false,
+
+          error:
+            "customer_phone must be E.164"
+        },
+        200
+      );
+    }
+
+    if (
+      !BOOKING_INDEX_READ_ENABLED
+    ) {
+      return sendVapiOrSimple(
+        res,
+        toolCallId,
+        {
+          success: false,
+          found: false,
+
+          error:
+            "BOOKING_INDEX_READ_DISABLED"
+        },
+        200
+      );
+    }
+
+    try {
+      const nowIso =
+        new Date().toISOString();
+
+      const supabase =
+        getSupabaseAdmin();
+
+      const {
+        data,
+        error
+      } = await supabase
+        .from(
+          "booking_index"
+        )
+        .select(
+          [
+            "order_id",
+            "scheduled_at",
+            "timezone",
+            "status",
+            "dispatch_status",
+            "series_id",
+            "series_sequence",
+            "series_total",
+            "created_at"
+          ].join(",")
+        )
+        .eq(
+          "customer_phone_e164",
+          customer_phone
+        )
+        .eq(
+          "booking_type",
+          "scheduled"
+        )
+        .neq(
+          "status",
+          "cancelled"
+        )
+        .gte(
+          "scheduled_at",
+          nowIso
+        )
+        .order(
+          "scheduled_at",
+          {
+            ascending: true
+          }
+        )
+        .limit(
+          maxResults
+        );
+
+      if (error) {
+        throw error;
+      }
+
+      const rows =
+        Array.isArray(data)
+          ? data
+          : [];
+
+      const bookings =
+        rows.map(
+          (row) => {
+            const local =
+              formatScheduledDateTime({
+                scheduledAt:
+                  row.scheduled_at,
+
+                timeZone:
+                  row.timezone ||
+                  SCHEDULED_BOOKING_TIME_ZONE
+              });
+
+            return {
+              booking_id:
+                String(
+                  row.order_id
+                ),
+
+              scheduled_at:
+                row.scheduled_at,
+
+              local_date:
+                local.local_date,
+
+              local_time:
+                local.local_time,
+
+              local_weekday:
+                local.local_weekday,
+
+              timezone:
+                local.timezone,
+
+              status:
+                row.status,
+
+              dispatch_status:
+                row.dispatch_status ||
+                null,
+
+              series_id:
+                row.series_id ||
+                null,
+
+              series_sequence:
+                row.series_sequence ||
+                null,
+
+              series_total:
+                row.series_total ||
+                null
+            };
+          }
+        );
+
+      const seriesById =
+        new Map();
+
+      const individualBookings =
+        [];
+
+      for (
+        const booking
+        of bookings
+      ) {
+        if (
+          !booking.series_id
+        ) {
+          individualBookings.push(
+            booking
+          );
+
+          continue;
+        }
+
+        if (
+          !seriesById.has(
+            booking.series_id
+          )
+        ) {
+          seriesById.set(
+            booking.series_id,
+            {
+              series_id:
+                booking.series_id,
+
+              expected_count:
+                booking.series_total ||
+                5,
+
+              active_count:
+                0,
+
+              start_local_date:
+                booking.local_date,
+
+              end_local_date:
+                booking.local_date,
+
+              local_time:
+                booking.local_time,
+
+              timezone:
+                booking.timezone,
+
+              bookings:
+                []
+            }
+          );
+        }
+
+        const series =
+          seriesById.get(
+            booking.series_id
+          );
+
+        series.bookings.push(
+          booking
+        );
+
+        series.active_count += 1;
+
+        series.end_local_date =
+          booking.local_date;
+      }
+
+      const series =
+        Array.from(
+          seriesById.values()
+        );
+
+      console.log(
+        "[UPCOMING BOOKINGS] lookup",
+        {
+          phone:
+            maskPhone(
+              customer_phone
+            ),
+
+          totalCount:
+            bookings.length,
+
+          seriesCount:
+            series.length,
+
+          individualCount:
+            individualBookings.length
+        }
+      );
+
+      return sendVapiOrSimple(
+        res,
+        toolCallId,
+        {
+          success: true,
+
+          found:
+            bookings.length > 0,
+
+          customer_phone:
+            customer_phone,
+
+          total_count:
+            bookings.length,
+
+          series_count:
+            series.length,
+
+          individual_count:
+            individualBookings.length,
+
+          series,
+
+          individual_bookings:
+            individualBookings
+        },
+        200
+      );
+    } catch (error) {
+      console.error(
+        "[UPCOMING BOOKINGS] lookup failed",
+        {
+          phone:
+            maskPhone(
+              customer_phone
+            ),
+
+          message:
+            String(
+              error?.message ||
+              error
+            )
+        }
+      );
+
+      return sendVapiOrSimple(
+        res,
+        toolCallId,
+        {
+          success: false,
+          found: false,
+
+          error:
+            "Upcoming booking lookup unavailable"
+        },
+        200
+      );
+    }
   }
 );
 /**
@@ -5547,6 +5929,86 @@ function getEasternClockContext() {
 
     timezone:
       "America/New_York"
+  };
+}
+function formatScheduledDateTime({
+  scheduledAt,
+  timeZone =
+    SCHEDULED_BOOKING_TIME_ZONE
+}) {
+  const timestampMs =
+    Date.parse(
+      String(
+        scheduledAt || ""
+      )
+    );
+
+  if (
+    !Number.isFinite(
+      timestampMs
+    )
+  ) {
+    throw new Error(
+      "Invalid scheduled_at"
+    );
+  }
+
+  const parts =
+    Object.fromEntries(
+      new Intl.DateTimeFormat(
+        "en-CA",
+        {
+          timeZone,
+
+          year:
+            "numeric",
+
+          month:
+            "2-digit",
+
+          day:
+            "2-digit",
+
+          hour:
+            "2-digit",
+
+          minute:
+            "2-digit",
+
+          weekday:
+            "long",
+
+          hourCycle:
+            "h23"
+        }
+      )
+        .formatToParts(
+          new Date(
+            timestampMs
+          )
+        )
+        .map(
+          (part) => [
+            part.type,
+            part.value
+          ]
+        )
+    );
+
+  return {
+    local_date:
+      `${parts.year}-${parts.month}-${parts.day}`,
+
+    local_time:
+      `${parts.hour}:${parts.minute}`,
+
+    local_weekday:
+      String(
+        parts.weekday || ""
+      ).toLowerCase(),
+
+    timezone:
+      timeZone
   };
 }
 function parseLocalTimeHHMM(
