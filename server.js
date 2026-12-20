@@ -6362,281 +6362,873 @@ const etaMinutes =
 // =========================
 // /fare-estimate
 // =========================
-// Input (direct JSON or Vapi tool-calls):
-// { pickup_address, destination_address, passengers?, customer_phone? }
+// Input:
+// {
+//   pickup_address,
+//   destination_address,
+//   passengers?,
+//   customer_phone?
+// }
 //
 // Output:
-// { success, fare_speak, currency, eta_minutes, pickup_address, destination_address }
+// {
+//   success,
+//   fare_amount,
+//   fare_display,
+//   fare_dollars,
+//   fare_cents,
+//   fare_speak,
+//   currency,
+//   eta_minutes,
+//   pickup_address,
+//   destination_address
+// }
 app.post(
   "/fare-estimate",
   requireProbeSecret,
   async (req, res) => {
-  let body;
-  try {
-    body = parseBodyOnce(req);
-  } catch (e) {
-    return res.status(400).json({
-      ok: false,
-      error: "INVALID_JSON_BODY",
-      message: String(e?.message || e)
-    });
-  }
+    let body;
 
-  const { toolCallId, args } = extractVapiToolCall(body);
-  const input = toolCallId ? args : body;
+    try {
+      body =
+        parseBodyOnce(req);
+    } catch (error) {
+      return res
+        .status(400)
+        .json({
+          ok: false,
 
-  const pickup_address = String(input?.pickup_address || "").trim();
-  const destination_address = String(input?.destination_address || "").trim();
-  const passengers = Number.isFinite(Number(input?.passengers)) ? Number(input.passengers) : 1;
+          error:
+            "INVALID_JSON_BODY",
 
-  // Prefer explicit customer_phone; else use caller id from Vapi if present
-  const customer_phone =
-    String(input?.customer_phone || "").trim() ||
-    String(input?.caller_phone || "").trim() ||
-    "+10000000000";
-
-  if (!pickup_address || !destination_address) {
-    return sendVapiOrSimple(
-      res,
-      toolCallId,
-      { success: false, error: "Missing pickup_address or destination_address" },
-      200
-    );
-  }
-
-  try {
-    requireOfficialEnv();
-    const jwt = await getOfficialTaxiCallerJwt();
-
-    const googleKey = process.env.GOOGLE_MAPS_API_KEY;
-    if (!googleKey) throw new Error("Missing GOOGLE_MAPS_API_KEY");
-
-    const companyId = Number(process.env.TAXICALLER_COMPANY_ID);
-    if (!Number.isFinite(companyId)) throw new Error("Missing TAXICALLER_COMPANY_ID");
-
-    // 1) Geocode pickup + destination
-    const geocode = async (address) => {
-      const url =
-        `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(address)}&key=${googleKey}`;
-      const r = await fetch(url);
-      const j = await r.json();
-      const loc = j?.results?.[0]?.geometry?.location;
-      if (!loc) throw new Error(
-  "Could not geocode requested address"
-);
-      return { lat: loc.lat, lng: loc.lng, formatted: j.results[0].formatted_address };
-    };
-
-    const [p, d] = await Promise.all([geocode(pickup_address), geocode(destination_address)]);
-
-    // TaxiCaller wants coords as [Long, Lat] with *1e6
-    const toTcCoords = ({ lat, lng }) => [Math.round(lng * 1e6), Math.round(lat * 1e6)];
-
-    // 2) Routes API for dist(m) + dur(s)
-    const routesRes = await fetch("https://routes.googleapis.com/directions/v2:computeRoutes", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Goog-Api-Key": googleKey,
-        "X-Goog-FieldMask": "routes.distanceMeters,routes.duration"
-      },
-      body: JSON.stringify({
-        origin: { location: { latLng: { latitude: p.lat, longitude: p.lng } } },
-        destination: { location: { latLng: { latitude: d.lat, longitude: d.lng } } },
-        travelMode: "DRIVE",
-        routingPreference: "TRAFFIC_UNAWARE"
-      })
-    });
-
-    const routesText = await routesRes.text();
-    let routesJson;
-    try { routesJson = JSON.parse(routesText); } catch { routesJson = { raw: routesText }; }
-
-    const route = routesJson?.routes?.[0];
-    const distMeters = route?.distanceMeters;
-
-    const durStr = route?.duration; // e.g. "683s" or "683.2s"
-    const durSeconds =
-      typeof durStr === "string" ? Math.round(parseFloat(durStr.replace("s", ""))) : null;
-
-    if (!routesRes.ok || typeof distMeters !== "number" || !Number.isFinite(durSeconds)) {
-      return sendVapiOrSimple(res, toolCallId, {
-        success: false,
-        error: "GOOGLE_ROUTES_FAILED",
-        google: { httpStatus: routesRes.status, body: routesJson }
-      }, 200);
+          message:
+            String(
+              error?.message ||
+              error
+            )
+        });
     }
 
-    // 3) Build minimal TaxiCaller availability payload
-    const nowSec = Math.floor(Date.now() / 1000);
-
-    const payload = {
-      order: {
-        company_id: companyId,
-        provider_id: 0,
-        items: [
-          {
-            "@type": "passengers",
-            seq: 0,
-            passenger: {
-              name: "Caller",
-              phone: customer_phone,
-              email: null
-            },
-            client_id: 42,
-            account: null,
-            require: { seats: Math.max(1, passengers), wc: 0, bags: 0 },
-            pay_info: [{ "@t": 0, data: null }],
-            custom_fields: {}
-          }
-        ],
-        route: {
-          nodes: [
-            {
-              actions: [{ "@type": "client_action", item_seq: 0, action: "in" }],
-              location: { name: p.formatted, coords: toTcCoords(p) },
-              times: { arrive: { target: nowSec, latest: 0 } },
-              info: { all: "" },
-              seq: 0
-            },
-            {
-              actions: [{ "@type": "client_action", item_seq: 0, action: "out" }],
-              location: { name: d.formatted, coords: toTcCoords(d) },
-              times: null,
-              info: {},
-              seq: 1
-            }
-          ],
-          legs: [
-            {
-              meta: { dist: distMeters, est_dur: durSeconds },
-              pts: [],
-              from_seq: 0,
-              to_seq: 1
-            }
-          ],
-          meta: { dist: distMeters, est_dur: durSeconds }
-        }
-      }
-    };
-
-    const url = joinUrl(
-      process.env.TAXICALLER_OFFICIAL_API_BASE_URL,
-      `/api/v1/booker/availability/order`
+    const {
+      toolCallId,
+      args
+    } = extractVapiToolCall(
+      body
     );
 
-    const tcRes = await fetch(url, {
-      method: "POST",
-      headers: {
-        accept: "application/json",
-        "content-type": "application/json",
-        authorization: `Bearer ${jwt}`
-      },
-      body: JSON.stringify(payload)
-    });
+    const input =
+      toolCallId
+        ? args
+        : body;
 
-    const text = await tcRes.text();
-    let data;
-    try { data = JSON.parse(text); } catch { data = { raw: text }; }
+    const pickup_address =
+      String(
+        input?.pickup_address ||
+        ""
+      ).trim();
 
-    if (!tcRes.ok) {
+    const destination_address =
+      String(
+        input?.destination_address ||
+        ""
+      ).trim();
+
+    const requestedPassengers =
+      Number(
+        input?.passengers
+      );
+
+    const passengers =
+      Number.isFinite(
+        requestedPassengers
+      )
+        ? Math.max(
+            1,
+            Math.floor(
+              requestedPassengers
+            )
+          )
+        : 1;
+
+    const customer_phone =
+      String(
+        input?.customer_phone ||
+        ""
+      ).trim() ||
+      String(
+        input?.caller_phone ||
+        ""
+      ).trim() ||
+      "+10000000000";
+
+    if (
+      !pickup_address ||
+      !destination_address
+    ) {
       return sendVapiOrSimple(
         res,
         toolCallId,
-        { success: false, error: `Availability error ${tcRes.status}`, data },
+        {
+          success: false,
+
+          error:
+            "Missing pickup_address or destination_address"
+        },
         200
       );
     }
 
-    const slots =
-  Array.isArray(
-    data?.slots
-  )
-    ? data.slots
-    : [];
+    try {
+      requireOfficialEnv();
 
-const slot =
-  slots.find(
-    (candidate) =>
-      candidate?.fare?.price != null ||
-      candidate?.fare_quote?.price != null ||
-      candidate?.fare_quote?.amount != null
-  ) ||
-  slots[0];
+      const jwt =
+        await getOfficialTaxiCallerJwt();
 
-if (!slot) {
-  return sendVapiOrSimple(
-    res,
-    toolCallId,
-    {
-      success: false,
-      error:
-        "No slot returned"
-    },
-    200
-  );
-}
+      const googleKey =
+        process.env
+          .GOOGLE_MAPS_API_KEY;
 
-console.log(
-  "[FARE ESTIMATE] provider fare fields",
-  {
-    currency:
-      slot?.fare?.currency ||
-      slot?.fare_quote?.currency ||
-      null,
+      if (!googleKey) {
+        throw new Error(
+          "Missing GOOGLE_MAPS_API_KEY"
+        );
+      }
 
-    fare_price:
-      slot?.fare?.price ??
-      null,
+      const companyId =
+        Number(
+          process.env
+            .TAXICALLER_COMPANY_ID
+        );
 
-    fare_quote_price:
-      slot?.fare_quote?.price ??
-      null,
+      if (
+        !Number.isFinite(
+          companyId
+        )
+      ) {
+        throw new Error(
+          "Missing TAXICALLER_COMPANY_ID"
+        );
+      }
 
-    fare_quote_amount:
-      slot?.fare_quote?.amount ??
-      null
+      const geocodeForFare =
+        async (address) => {
+          const url =
+            "https://maps.googleapis.com/maps/api/geocode/json?" +
+            new URLSearchParams({
+              address,
+              key:
+                googleKey
+            }).toString();
+
+          const response =
+            await fetch(url);
+
+          const data =
+            await response.json();
+
+          const result =
+            data?.results?.[0];
+
+          const location =
+            result?.geometry
+              ?.location;
+
+          if (
+            !response.ok ||
+            data?.status !== "OK" ||
+            !location
+          ) {
+            throw new Error(
+              "Could not geocode requested address"
+            );
+          }
+
+          return {
+            lat:
+              location.lat,
+
+            lng:
+              location.lng,
+
+            formatted:
+              result.formatted_address
+          };
+        };
+
+      const [
+        pickup,
+        destination
+      ] = await Promise.all([
+        geocodeForFare(
+          pickup_address
+        ),
+
+        geocodeForFare(
+          destination_address
+        )
+      ]);
+
+      const toTaxiCallerCoords =
+        ({
+          lat,
+          lng
+        }) => [
+          Math.round(
+            lng * 1e6
+          ),
+
+          Math.round(
+            lat * 1e6
+          )
+        ];
+
+      const routesResponse =
+        await fetch(
+          "https://routes.googleapis.com/directions/v2:computeRoutes",
+          {
+            method: "POST",
+
+            headers: {
+              "Content-Type":
+                "application/json",
+
+              "X-Goog-Api-Key":
+                googleKey,
+
+              "X-Goog-FieldMask":
+                "routes.distanceMeters,routes.duration"
+            },
+
+            body:
+              JSON.stringify({
+                origin: {
+                  location: {
+                    latLng: {
+                      latitude:
+                        pickup.lat,
+
+                      longitude:
+                        pickup.lng
+                    }
+                  }
+                },
+
+                destination: {
+                  location: {
+                    latLng: {
+                      latitude:
+                        destination.lat,
+
+                      longitude:
+                        destination.lng
+                    }
+                  }
+                },
+
+                travelMode:
+                  "DRIVE",
+
+                routingPreference:
+                  "TRAFFIC_UNAWARE"
+              })
+          }
+        );
+
+      const routesText =
+        await routesResponse.text();
+
+      let routesData = {};
+
+      try {
+        routesData =
+          JSON.parse(
+            routesText
+          );
+      } catch {
+        routesData = {};
+      }
+
+      const route =
+        routesData
+          ?.routes?.[0];
+
+      const distanceMeters =
+        route?.distanceMeters;
+
+      const durationText =
+        route?.duration;
+
+      const durationSeconds =
+        typeof durationText ===
+        "string"
+          ? Math.round(
+              parseFloat(
+                durationText.replace(
+                  "s",
+                  ""
+                )
+              )
+            )
+          : null;
+
+      if (
+        !routesResponse.ok ||
+        typeof distanceMeters !==
+          "number" ||
+        !Number.isFinite(
+          durationSeconds
+        )
+      ) {
+        return sendVapiOrSimple(
+          res,
+          toolCallId,
+          {
+            success: false,
+
+            error:
+              "GOOGLE_ROUTES_FAILED",
+
+            google_status:
+              routesResponse.status
+          },
+          200
+        );
+      }
+
+      const nowSeconds =
+        Math.floor(
+          Date.now() / 1000
+        );
+
+      const payload = {
+        order: {
+          company_id:
+            companyId,
+
+          provider_id:
+            0,
+
+          items: [
+            {
+              "@type":
+                "passengers",
+
+              seq:
+                0,
+
+              passenger: {
+                name:
+                  "Caller",
+
+                phone:
+                  customer_phone,
+
+                email:
+                  null
+              },
+
+              client_id:
+                42,
+
+              account:
+                null,
+
+              require: {
+                seats:
+                  passengers,
+
+                wc:
+                  0,
+
+                bags:
+                  0
+              },
+
+              pay_info: [
+                {
+                  "@t":
+                    0,
+
+                  data:
+                    null
+                }
+              ],
+
+              custom_fields:
+                {}
+            }
+          ],
+
+          route: {
+            nodes: [
+              {
+                actions: [
+                  {
+                    "@type":
+                      "client_action",
+
+                    item_seq:
+                      0,
+
+                    action:
+                      "in"
+                  }
+                ],
+
+                location: {
+                  name:
+                    pickup.formatted,
+
+                  coords:
+                    toTaxiCallerCoords(
+                      pickup
+                    )
+                },
+
+                times: {
+                  arrive: {
+                    target:
+                      nowSeconds,
+
+                    latest:
+                      0
+                  }
+                },
+
+                info: {
+                  all:
+                    ""
+                },
+
+                seq:
+                  0
+              },
+
+              {
+                actions: [
+                  {
+                    "@type":
+                      "client_action",
+
+                    item_seq:
+                      0,
+
+                    action:
+                      "out"
+                  }
+                ],
+
+                location: {
+                  name:
+                    destination
+                      .formatted,
+
+                  coords:
+                    toTaxiCallerCoords(
+                      destination
+                    )
+                },
+
+                times:
+                  null,
+
+                info:
+                  {},
+
+                seq:
+                  1
+              }
+            ],
+
+            legs: [
+              {
+                meta: {
+                  dist:
+                    distanceMeters,
+
+                  est_dur:
+                    durationSeconds
+                },
+
+                pts:
+                  [],
+
+                from_seq:
+                  0,
+
+                to_seq:
+                  1
+              }
+            ],
+
+            meta: {
+              dist:
+                distanceMeters,
+
+              est_dur:
+                durationSeconds
+            }
+          }
+        }
+      };
+
+      const availabilityUrl =
+        joinUrl(
+          TAXICALLER_OFFICIAL_API_BASE_URL,
+          "/api/v1/booker/availability/order"
+        );
+
+      const taxiCallerResponse =
+        await fetch(
+          availabilityUrl,
+          {
+            method: "POST",
+
+            headers: {
+              accept:
+                "application/json",
+
+              "content-type":
+                "application/json",
+
+              authorization:
+                `Bearer ${jwt}`
+            },
+
+            body:
+              JSON.stringify(
+                payload
+              )
+          }
+        );
+
+      const taxiCallerText =
+        await taxiCallerResponse
+          .text();
+
+      let taxiCallerData = {};
+
+      try {
+        taxiCallerData =
+          JSON.parse(
+            taxiCallerText
+          );
+      } catch {
+        taxiCallerData = {};
+      }
+
+      if (
+        !taxiCallerResponse.ok
+      ) {
+        return sendVapiOrSimple(
+          res,
+          toolCallId,
+          {
+            success: false,
+
+            error:
+              `Availability error ${taxiCallerResponse.status}`
+          },
+          200
+        );
+      }
+
+      const slots =
+        Array.isArray(
+          taxiCallerData
+            ?.slots
+        )
+          ? taxiCallerData
+              .slots
+          : [];
+
+      const slot =
+        slots.find(
+          (candidate) =>
+            candidate?.fare
+              ?.price != null ||
+            candidate
+              ?.fare_quote
+              ?.price != null ||
+            candidate
+              ?.fare_quote
+              ?.amount != null
+        ) ||
+        slots[0];
+
+      if (!slot) {
+        return sendVapiOrSimple(
+          res,
+          toolCallId,
+          {
+            success: false,
+
+            error:
+              "No slot returned"
+          },
+          200
+        );
+      }
+
+      console.log(
+        "[FARE ESTIMATE] provider fare fields",
+        {
+          currency:
+            slot?.fare
+              ?.currency ||
+            slot?.fare_quote
+              ?.currency ||
+            null,
+
+          fare_price:
+            slot?.fare
+              ?.price ??
+            null,
+
+          fare_quote_price:
+            slot?.fare_quote
+              ?.price ??
+            null,
+
+          fare_quote_amount:
+            slot?.fare_quote
+              ?.amount ??
+            null
+        }
+      );
+
+      const currency =
+        slot?.fare
+          ?.currency ||
+        slot?.fare_quote
+          ?.currency ||
+        "USD";
+
+      const priceRaw =
+        slot?.fare
+          ?.price ??
+        slot?.fare_quote
+          ?.price ??
+        null;
+
+      let fareNumber = null;
+
+      if (
+        priceRaw != null
+      ) {
+        const parsedPrice =
+          Number(priceRaw);
+
+        if (
+          Number.isFinite(
+            parsedPrice
+          )
+        ) {
+          // Human-readable prices are already
+          // expressed in currency units.
+          fareNumber =
+            parsedPrice;
+        }
+      }
+
+      if (fareNumber == null) {
+        const amountRaw =
+          slot?.fare_quote
+            ?.amount;
+
+        if (amountRaw == null) {
+          return sendVapiOrSimple(
+            res,
+            toolCallId,
+            {
+              success: false,
+
+              error:
+                "No fare quote returned"
+            },
+            200
+          );
+        }
+
+        const amount =
+          Number(amountRaw);
+
+        if (
+          !Number.isFinite(
+            amount
+          )
+        ) {
+          return sendVapiOrSimple(
+            res,
+            toolCallId,
+            {
+              success: false,
+
+              error:
+                "Invalid fare amount"
+            },
+            200
+          );
+        }
+
+        if (
+          currency !== "USD"
+        ) {
+          return sendVapiOrSimple(
+            res,
+            toolCallId,
+            {
+              success: false,
+
+              error:
+                "UNSUPPORTED_FARE_CURRENCY_SCALE",
+
+              currency
+            },
+            200
+          );
+        }
+
+        // Observed TaxiCaller USD fixed-point scale:
+        // 70000 -> $70.00
+        // 56000 -> $56.00
+        // 82600 -> $82.60
+        fareNumber =
+          amount / 1000;
+      }
+
+      if (
+        !Number.isFinite(
+          fareNumber
+        ) ||
+        fareNumber < 0
+      ) {
+        return sendVapiOrSimple(
+          res,
+          toolCallId,
+          {
+            success: false,
+
+            error:
+              "INVALID_FARE_VALUE"
+          },
+          200
+        );
+      }
+
+      const totalFareCents =
+        Math.round(
+          (
+            fareNumber +
+            Number.EPSILON
+          ) * 100
+        );
+
+      const fare_dollars =
+        Math.floor(
+          totalFareCents /
+          100
+        );
+
+      const fare_cents =
+        totalFareCents %
+        100;
+
+      const fare_amount =
+        totalFareCents /
+        100;
+
+      const fare_display =
+        `$${fare_dollars}.${String(
+          fare_cents
+        ).padStart(
+          2,
+          "0"
+        )}`;
+
+      const fare_speak =
+        fare_cents === 0
+          ? `${fare_dollars} dollars`
+          : `${fare_dollars} dollars and ${fare_cents} cents`;
+
+      const etaUnix =
+        Number(
+          slot?.eta
+        );
+
+      const eta_minutes =
+        Number.isFinite(
+          etaUnix
+        )
+          ? Math.max(
+              0,
+              Math.round(
+                (
+                  etaUnix -
+                  nowSeconds
+                ) / 60
+              )
+            )
+          : null;
+
+      return sendVapiOrSimple(
+        res,
+        toolCallId,
+        {
+          success: true,
+
+          pickup_address:
+            pickup.formatted,
+
+          destination_address:
+            destination
+              .formatted,
+
+          currency,
+
+          eta_minutes,
+
+          fare_amount,
+
+          fare_display,
+
+          fare_dollars,
+
+          fare_cents,
+
+          fare_speak
+        },
+        200
+      );
+    } catch (error) {
+      console.error(
+        "[FARE ESTIMATE] failed",
+        {
+          message:
+            String(
+              error?.message ||
+              error
+            )
+        }
+      );
+
+      return sendVapiOrSimple(
+        res,
+        toolCallId,
+        {
+          success: false,
+
+          error:
+            String(
+              error?.message ||
+              error
+            )
+        },
+        200
+      );
+    }
   }
 );
-
-    // ✅ Currency can be in different places
-    const currency =
-      slot?.fare?.currency ||
-      slot?.fare_quote?.currency ||
-      null;
-
-    // ✅ Prefer TaxiCaller "human price" (NO scaling)
-    const priceRaw =
-      slot?.fare?.price ??
-      slot?.fare_quote?.price ??
-      null;
-
-    let fare_speak = null;
-
-    if (typeof priceRaw === "number" && Number.isFinite(priceRaw)) {
-      fare_speak = String(priceRaw);
-    } else {
-      // Fallback to amount only if price is missing
-      if (slot?.fare_quote?.amount == null) {
-        return sendVapiOrSimple(
-          res,
-          toolCallId,
-          { success: false, error: "No fare quote returned", data },
-          200
-        );
-      }
-
-      const amountRaw = slot.fare_quote.amount;
-      const amount = typeof amountRaw === "string" ? Number(amountRaw) : amountRaw;
-
-      if (!Number.isFinite(amount)) {
-        return sendVapiOrSimple(
-          res,
-          toolCallId,
-          { success: false, error: "Invalid fare amount", data },
-          200
-        );
-      }
 
 /*
  * TaxiCaller fare_quote.amount uses a fixed-point
