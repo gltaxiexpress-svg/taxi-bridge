@@ -6548,17 +6548,56 @@ app.post(
       );
     }
 
-    const slots = Array.isArray(data?.slots) ? data.slots : [];
-    const slot = slots.find(s => s?.fare_quote?.amount != null) || slots[0];
+    const slots =
+  Array.isArray(
+    data?.slots
+  )
+    ? data.slots
+    : [];
 
-    if (!slot) {
-      return sendVapiOrSimple(
-        res,
-        toolCallId,
-        { success: false, error: "No slot returned", data },
-        200
-      );
-    }
+const slot =
+  slots.find(
+    (candidate) =>
+      candidate?.fare?.price != null ||
+      candidate?.fare_quote?.price != null ||
+      candidate?.fare_quote?.amount != null
+  ) ||
+  slots[0];
+
+if (!slot) {
+  return sendVapiOrSimple(
+    res,
+    toolCallId,
+    {
+      success: false,
+      error:
+        "No slot returned"
+    },
+    200
+  );
+}
+
+console.log(
+  "[FARE ESTIMATE] provider fare fields",
+  {
+    currency:
+      slot?.fare?.currency ||
+      slot?.fare_quote?.currency ||
+      null,
+
+    fare_price:
+      slot?.fare?.price ??
+      null,
+
+    fare_quote_price:
+      slot?.fare_quote?.price ??
+      null,
+
+    fare_quote_amount:
+      slot?.fare_quote?.amount ??
+      null
+  }
+);
 
     // ✅ Currency can be in different places
     const currency =
