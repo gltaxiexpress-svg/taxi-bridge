@@ -6665,13 +6665,42 @@ if (
   fare_speak =
     String(amount);
 }
-} logic only as fallback
-      if (currency === "USD" && typeof amount === "number") {
-        fare_speak = (amount / 100).toFixed(2);
-      } else if (typeof amount === "number") {
-        fare_speak = String(amount);
-      }
-    }
+if (!Number.isFinite(amount)) {
+  return sendVapiOrSimple(
+    res,
+    toolCallId,
+    {
+      success: false,
+      error:
+        "Invalid fare amount"
+    },
+    200
+  );
+}
+
+/*
+ * TaxiCaller fare_quote.amount uses a fixed-point
+ * scale of 1000 for USD.
+ *
+ * Examples:
+ * 70000 -> $70.00
+ * 56000 -> $56.00
+ * 82600 -> $82.60
+ */
+if (
+  currency === "USD" &&
+  typeof amount === "number"
+) {
+  fare_speak =
+    (
+      amount / 1000
+    ).toFixed(2);
+} else if (
+  typeof amount === "number"
+) {
+  fare_speak =
+    String(amount);
+}
 
   /*
  * Preserve the monetary value returned by TaxiCaller.
