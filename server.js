@@ -6367,7 +6367,10 @@ const etaMinutes =
 //
 // Output:
 // { success, fare_speak, currency, eta_minutes, pickup_address, destination_address }
-app.post("/fare-estimate", async (req, res) => {
+app.post(
+  "/fare-estimate",
+  requireProbeSecret,
+  async (req, res) => {
   let body;
   try {
     body = parseBodyOnce(req);
