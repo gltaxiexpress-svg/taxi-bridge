@@ -6664,6 +6664,7 @@ if (
 ) {
   fare_speak =
     String(amount);
+}
 } logic only as fallback
       if (currency === "USD" && typeof amount === "number") {
         fare_speak = (amount / 100).toFixed(2);
