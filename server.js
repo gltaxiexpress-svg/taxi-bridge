@@ -6638,7 +6638,7 @@ console.log(
         );
       }
 
-      // /*
+/*
  * TaxiCaller fare_quote.amount uses a fixed-point
  * scale of 1000 for USD.
  *
