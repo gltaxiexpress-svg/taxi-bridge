@@ -6607,7 +6607,7 @@ app.post(
       }
     }
 
-    /*
+  /*
  * Preserve the monetary value returned by TaxiCaller.
  *
  * Examples:
@@ -6710,6 +6710,34 @@ return sendVapiOrSimple(
   },
   200
 );
+
+} catch (error) {
+  console.error(
+    "[FARE ESTIMATE] failed",
+    {
+      message:
+        String(
+          error?.message ||
+          error
+        )
+    }
+  );
+
+  return sendVapiOrSimple(
+    res,
+    toolCallId,
+    {
+      success: false,
+      error:
+        String(
+          error?.message ||
+          error
+        )
+    },
+    200
+  );
+}
+});
 /**
  * =========================
  * ETA helpers
