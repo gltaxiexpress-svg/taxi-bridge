@@ -6607,37 +6607,109 @@ app.post(
       }
     }
 
-    // ✅ Normalize 10x scale + remove decimals using Math.round
-    // Example: "72.00" -> 72 -> /10 => 7.2 -> round => "7"
-    const fareNumber = Number(fare_speak);
-    if (Number.isFinite(fareNumber)) {
-      const normalized = fareNumber / 10;
-      fare_speak = String(Math.round(normalized));
-    }
+    /*
+ * Preserve the monetary value returned by TaxiCaller.
+ *
+ * Examples:
+ * 56    -> $56.00
+ * 82    -> $82.00
+ * 82.60 -> $82.60
+ *
+ * Do not move or reinterpret the decimal point.
+ * Separate dollars and cents only for unambiguous speech.
+ */
+const fareNumber =
+  Number(fare_speak);
 
-    const etaUnix = slot.eta;
-    const eta_minutes = typeof etaUnix === "number"
-      ? Math.max(0, Math.round((etaUnix - nowSec) / 60))
-      : null;
+if (
+  !Number.isFinite(
+    fareNumber
+  ) ||
+  fareNumber < 0
+) {
+  return sendVapiOrSimple(
+    res,
+    toolCallId,
+    {
+      success: false,
+      error:
+        "INVALID_FARE_VALUE"
+    },
+    200
+  );
+}
 
-    return sendVapiOrSimple(res, toolCallId, {
-      success: true,
-      pickup_address: p.formatted,
-      destination_address: d.formatted,
-      currency,
-      eta_minutes,
-      fare_speak
-    }, 200);
+const totalFareCents =
+  Math.round(
+    (
+      fareNumber +
+      Number.EPSILON
+    ) * 100
+  );
 
-  } catch (e) {
-    return sendVapiOrSimple(
-      res,
-      toolCallId,
-      { success: false, error: String(e?.message || e) },
-      200
-    );
-  }
-});
+const fare_dollars =
+  Math.floor(
+    totalFareCents / 100
+  );
+
+const fare_cents =
+  totalFareCents % 100;
+
+const fare_amount =
+  totalFareCents / 100;
+
+const fare_display =
+  `$${fare_dollars}.${String(
+    fare_cents
+  ).padStart(2, "0")}`;
+
+fare_speak =
+  fare_cents === 0
+    ? `${fare_dollars} dollars`
+    : `${fare_dollars} dollars and ${fare_cents} cents`;
+
+const etaUnix =
+  slot.eta;
+
+const eta_minutes =
+  typeof etaUnix === "number"
+    ? Math.max(
+        0,
+        Math.round(
+          (etaUnix - nowSec) / 60
+        )
+      )
+    : null;
+
+return sendVapiOrSimple(
+  res,
+  toolCallId,
+  {
+    success: true,
+
+    pickup_address:
+      p.formatted,
+
+    destination_address:
+      d.formatted,
+
+    currency:
+      currency || "USD",
+
+    eta_minutes,
+
+    fare_amount,
+
+    fare_display,
+
+    fare_dollars,
+
+    fare_cents,
+
+    fare_speak
+  },
+  200
+);
 /**
  * =========================
  * ETA helpers
