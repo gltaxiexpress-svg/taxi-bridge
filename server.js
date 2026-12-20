@@ -6638,7 +6638,33 @@ console.log(
         );
       }
 
-      // keep your old logic only as fallback
+      // /*
+ * TaxiCaller fare_quote.amount uses a fixed-point
+ * scale of 1000 for USD.
+ *
+ * Examples:
+ * 70000 -> $70.00
+ * 56000 -> $56.00
+ * 82600 -> $82.60
+ *
+ * If TaxiCaller supplies fare.price or
+ * fare_quote.price, those human-readable values
+ * are preferred above and are not rescaled.
+ */
+if (
+  currency === "USD" &&
+  typeof amount === "number"
+) {
+  fare_speak =
+    (
+      amount / 1000
+    ).toFixed(2);
+} else if (
+  typeof amount === "number"
+) {
+  fare_speak =
+    String(amount);
+} logic only as fallback
       if (currency === "USD" && typeof amount === "number") {
         fare_speak = (amount / 100).toFixed(2);
       } else if (typeof amount === "number") {
