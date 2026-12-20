@@ -20,8 +20,10 @@ import {
 } from "@supabase/supabase-js";
 
 import {
-  randomUUID
+  randomUUID,
+  timingSafeEqual
 } from "node:crypto";
+
 console.log("BOOT:", new Date().toISOString());
 
 const app = express();
@@ -386,11 +388,11 @@ function requireProbeSecret(
   );
 
   const valid =
-    expectedBuffer.length === receivedBuffer.length &&
-    require("crypto").timingSafeEqual(
-      expectedBuffer,
-      receivedBuffer
-    );
+  expectedBuffer.length === receivedBuffer.length &&
+  timingSafeEqual(
+    expectedBuffer,
+    receivedBuffer
+  );
 
   if (!valid) {
     // Safe diagnostics: logs only header presence, never its value.
