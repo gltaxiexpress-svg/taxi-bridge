@@ -250,12 +250,46 @@ async function sendComplaintToSlack({
     );
   }
 
-  const severity =
-    slackSafe(
-      complaint?.severity ||
-      "not_determined",
-      50
-    );
+  const severityValue =
+    complaint?.severity ||
+    "not_determined";
+
+  const severityLabels = {
+    low: "Baja",
+    medium: "Media",
+    high: "Alta",
+    emergency: "Emergencia",
+    not_determined: "No determinada"
+  };
+
+  const actionLabels = {
+    supervisor_callback:
+      "Devolución de llamada del supervisor",
+
+    safety_escalation:
+      "Escalamiento inmediato de seguridad",
+
+    investigate_driver:
+      "Investigar al conductor",
+
+    refund_or_fare_review:
+      "Revisar tarifa o reembolso",
+
+    lost_property_follow_up:
+      "Seguimiento de objeto perdido",
+
+    booking_review:
+      "Revisar la reservación",
+
+    customer_service_follow_up:
+      "Seguimiento de servicio al cliente",
+
+    none_specified:
+      "No especificada",
+
+    other:
+      "Otra"
+  };
 
   const category =
     slackSafe(
@@ -264,17 +298,32 @@ async function sendComplaintToSlack({
       100
     );
 
+  const severity =
+    slackSafe(
+      severityLabels[
+        severityValue
+      ] || severityValue,
+      50
+    );
+
   const summary =
     slackSafe(
       complaint?.summary ||
-      "No summary available",
+      "No disponible",
       1500
+    );
+
+  const customerName =
+    slackSafe(
+      complaint?.customer_name ||
+      "No indicado",
+      200
     );
 
   const driver =
     slackSafe(
       complaint?.driver_mentioned ||
-      "Not mentioned",
+      "No indicado",
       200
     );
 
@@ -282,66 +331,125 @@ async function sendComplaintToSlack({
     slackSafe(
       complaint
         ?.vehicle_unit_mentioned ||
-      "Not mentioned",
+      "No indicada",
       200
+    );
+
+  const incidentDateOrTime =
+    slackSafe(
+      complaint
+        ?.incident_date_or_time ||
+      "No indicado",
+      300
+    );
+
+  const incidentLocation =
+    slackSafe(
+      complaint
+        ?.incident_location ||
+      "No indicado",
+      500
     );
 
   const requestedResolution =
     slackSafe(
       complaint
         ?.requested_resolution ||
-      "Not specified",
+      "No especificada",
       1000
     );
+
+  const followUpActionValue =
+    complaint?.follow_up_action ||
+    "none_specified";
+
+  const followUpAction =
+    slackSafe(
+      actionLabels[
+        followUpActionValue
+      ] ||
+      followUpActionValue,
+      500
+    );
+
+  const callbackRequested =
+    complaint?.callback_requested === true
+      ? "Sí"
+      : "No";
+
+  const immediateSafetyRisk =
+    complaint?.immediate_safety_risk === true
+      ? "Sí — requiere atención inmediata"
+      : "No detectado";
 
   const callId =
     slackSafe(
       message?.call?.id ||
-      "Unavailable",
+      "No disponible",
       200
     );
+
+  const rawCustomerPhone =
+    message?.customer?.number ||
+    message?.call?.customer?.number ||
+    message?.call?.customer
+      ?.phoneNumber ||
+    "";
 
   const customerPhone =
     slackSafe(
       maskPhone(
-        message?.customer?.number ||
-        ""
-      ) || "Unavailable",
+        rawCustomerPhone
+      ) || "No disponible",
       100
-    );
-
-  const endedReason =
-    slackSafe(
-      message?.endedReason ||
-      "Unavailable",
-      200
     );
 
   let title =
     "📋 *Nueva queja de cliente*";
 
-  if (severity === "high") {
+  if (severityValue === "high") {
     title =
-      "⚠️ *Queja de alta gravedad*";
+      "⚠️ *Queja de prioridad alta*";
   }
 
-  if (severity === "emergency") {
+  if (
+    severityValue === "emergency" ||
+    complaint
+      ?.immediate_safety_risk === true
+  ) {
     title =
-      "🚨 *QUEJA DE EMERGENCIA*";
+      "🚨 *QUEJA URGENTE — REVISIÓN INMEDIATA*";
   }
 
   const text = [
     title,
     "",
-    `*Categoría:* ${category}`,
-    `*Gravedad:* ${severity}`,
-    `*Resumen:* ${summary}`,
-    `*Conductor:* ${driver}`,
-    `*Unidad:* ${vehicle}`,
-    `*Resolución solicitada:* ${requestedResolution}`,
-    `*Cliente:* ${customerPhone}`,
-    `*Motivo de finalización:* ${endedReason}`,
-    `*Referencia de llamada:* ${callId}`
+    "*Clasificación*",
+    `• Categoría: ${category}`,
+    `• Prioridad: ${severity}`,
+    `• Riesgo inmediato: ${immediateSafetyRisk}`,
+    "",
+    "*Resumen*",
+    summary,
+    "",
+    "*Personas y unidad*",
+    `• Cliente: ${customerName}`,
+    `• Teléfono: ${customerPhone}`,
+    `• Conductor: ${driver}`,
+    `• Unidad: ${vehicle}`,
+    "",
+    "*Incidente*",
+    `• Fecha u hora indicada: ${incidentDateOrTime}`,
+    `• Lugar indicado: ${incidentLocation}`,
+    "",
+    "*Seguimiento*",
+    `• Resolución solicitada: ${requestedResolution}`,
+    `• Devolución de llamada: ${callbackRequested}`,
+    `• Acción operativa: ${followUpAction}`,
+    "",
+    `*Referencia de llamada:* ${callId}`,
+    "",
+    "_Este reporte resume una alegación del cliente y no constituye una verificación de los hechos._"
   ].join("\n");
 
   const response =
