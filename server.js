@@ -215,6 +215,7 @@ function slackSafe(
 function getComplaintOutput(
   structuredOutputs
 ) {
+  
   if (
     !structuredOutputs ||
     typeof structuredOutputs !== "object"
@@ -239,7 +240,34 @@ function getComplaintOutput(
     matchingOutput.result
   );
 }
+function getLostPropertyOutput(
+  structuredOutputs
+) {
+  if (
+    !structuredOutputs ||
+    typeof structuredOutputs !==
+      "object"
+  ) {
+    return null;
+  }
 
+  const matchingOutput =
+    Object.values(
+      structuredOutputs
+    ).find(
+      (output) =>
+        output?.name ===
+        LOST_PROPERTY_STRUCTURED_OUTPUT_NAME
+    );
+
+  if (!matchingOutput) {
+    return null;
+  }
+
+  return parseStructuredOutputResult(
+    matchingOutput.result
+  );
+}
 const COMPLAINT_STATUS_LABELS =
   Object.freeze({
     new: "Nueva",
@@ -1413,6 +1441,1155 @@ async function handleComplaintSlackInteraction(
     }
   );
 }
+const LOST_PROPERTY_STATUS_LABELS =
+  Object.freeze({
+    new:
+      "Nuevo",
+
+    in_progress:
+      "En proceso",
+
+    driver_contacted:
+      "Conductor contactado",
+
+    found:
+      "Objeto encontrado",
+
+    returned:
+      "Devuelto al cliente",
+
+    closed_not_found:
+      "Cerrado — no localizado"
+  });
+
+const LOST_PROPERTY_CATEGORY_LABELS =
+  Object.freeze({
+    phone:
+      "Teléfono",
+
+    wallet:
+      "Cartera",
+
+    keys:
+      "Llaves",
+
+    bag:
+      "Bolso o equipaje",
+
+    documents:
+      "Documentos",
+
+    clothing:
+      "Ropa",
+
+    electronics:
+      "Electrónico",
+
+    jewelry:
+      "Joyería",
+
+    medical_item:
+      "Artículo médico",
+
+    other:
+      "Otro",
+
+    not_determined:
+      "No determinado"
+  });
+
+function createLostPropertyCaseNumber() {
+  const datePart =
+    new Intl.DateTimeFormat(
+      "en-CA",
+      {
+        timeZone:
+          "America/New_York",
+
+        year:
+          "numeric",
+
+        month:
+          "2-digit",
+
+        day:
+          "2-digit"
+      }
+    )
+      .format(
+        new Date()
+      )
+      .replace(
+        /-/g,
+        ""
+      );
+
+  const suffix =
+    randomUUID()
+      .replace(
+        /-/g,
+        ""
+      )
+      .slice(
+        0,
+        6
+      )
+      .toUpperCase();
+
+  return `LF-${datePart}-${suffix}`;
+}
+
+async function getLostPropertyCaseByCallId(
+  callId
+) {
+  const supabase =
+    getSupabaseAdmin();
+
+  const {
+    data,
+    error
+  } = await supabase
+    .from(
+      "lost_property_cases"
+    )
+    .select("*")
+    .eq(
+      "call_id",
+      callId
+    )
+    .maybeSingle();
+
+  if (error) {
+    throw new Error(
+      `Lost property lookup failed: ${error.message}`
+    );
+  }
+
+  return data || null;
+}
+
+async function createOrGetLostPropertyCase({
+  lostProperty,
+  message
+}) {
+  const callId =
+    String(
+      message?.call?.id ||
+      ""
+    ).trim();
+
+  if (!callId) {
+    throw new Error(
+      "Lost property report is missing call ID"
+    );
+  }
+
+  const existing =
+    await getLostPropertyCaseByCallId(
+      callId
+    );
+
+  if (existing) {
+    return {
+      created:
+        false,
+
+      record:
+        existing
+    };
+  }
+
+  const nowIso =
+    new Date()
+      .toISOString();
+
+  const row = {
+    case_number:
+      createLostPropertyCaseNumber(),
+
+    call_id:
+      callId,
+
+    status:
+      "new",
+
+    summary:
+      nullableComplaintText(
+        lostProperty?.summary,
+        3000
+      ),
+
+    item_category:
+      nullableComplaintText(
+        lostProperty
+          ?.item_category,
+        100
+      ),
+
+    item_description:
+      nullableComplaintText(
+        lostProperty
+          ?.item_description,
+        2000
+      ),
+
+    distinguishing_features:
+      nullableComplaintText(
+        lostProperty
+          ?.distinguishing_features,
+        2000
+      ),
+
+    lost_date_or_time:
+      nullableComplaintText(
+        lostProperty
+          ?.lost_date_or_time,
+        500
+      ),
+
+    pickup_location:
+      nullableComplaintText(
+        lostProperty
+          ?.pickup_location,
+        1000
+      ),
+
+    destination_location:
+      nullableComplaintText(
+        lostProperty
+          ?.destination_location,
+        1000
+      ),
+
+    last_seen_location:
+      nullableComplaintText(
+        lostProperty
+          ?.last_seen_location,
+        1000
+      ),
+
+    driver_mentioned:
+      nullableComplaintText(
+        lostProperty
+          ?.driver_mentioned,
+        300
+      ),
+
+    vehicle_unit_mentioned:
+      nullableComplaintText(
+        lostProperty
+          ?.vehicle_unit_mentioned,
+        300
+      ),
+
+    related_booking_id:
+  nullableComplaintText(
+    lostProperty
+      ?.related_booking_id,
+    300
+  ),
+
+callback_requested:
+  lostProperty
+    ?.callback_requested === true,
+
+requested_follow_up:
+  nullableComplaintText(
+    lostProperty
+      ?.requested_follow_up,
+    1000
+  ),
+
+customer_name:
+      nullableComplaintText(
+        lostProperty
+          ?.customer_name,
+        300
+      ),
+
+    customer_phone_e164:
+      getComplaintCustomerPhone(
+        message
+      ),
+
+    status_updated_at:
+      nowIso,
+
+    updated_at:
+      nowIso
+  };
+
+  const supabase =
+    getSupabaseAdmin();
+
+  const {
+    data,
+    error
+  } = await supabase
+    .from(
+      "lost_property_cases"
+    )
+    .insert(row)
+    .select("*")
+    .single();
+
+  if (!error) {
+    return {
+      created:
+        true,
+
+      record:
+        data
+    };
+  }
+
+  /*
+   * Protect against two simultaneous
+   * deliveries of the same call.
+   */
+  if (
+    String(
+      error.code || ""
+    ) === "23505"
+  ) {
+    const duplicate =
+      await getLostPropertyCaseByCallId(
+        callId
+      );
+
+    if (duplicate) {
+      return {
+        created:
+          false,
+
+        record:
+          duplicate
+      };
+    }
+  }
+
+  throw new Error(
+    `Lost property insert failed: ${error.message}`
+  );
+}
+
+function buildLostPropertySlackPayload(
+  lostPropertyCase
+) {
+  const statusValue =
+    lostPropertyCase
+      ?.status ||
+    "new";
+
+  const status =
+    LOST_PROPERTY_STATUS_LABELS[
+      statusValue
+    ] || statusValue;
+
+  const categoryValue =
+    lostPropertyCase
+      ?.item_category ||
+    "not_determined";
+
+  const category =
+    LOST_PROPERTY_CATEGORY_LABELS[
+      categoryValue
+    ] || categoryValue;
+
+  const responsible =
+    lostPropertyCase
+      ?.assigned_to_slack_user_name ||
+    "Sin asignar";
+
+  const customerPhone =
+    lostPropertyCase
+      ?.customer_phone_e164
+      ? String(
+          lostPropertyCase
+            .customer_phone_e164
+        ).trim()
+      : "No disponible";
+const callbackRequested =
+  lostPropertyCase
+    ?.callback_requested
+    ? "Sí"
+    : "No";
+  
+  const field = (
+    label,
+    value,
+    maxLength = 700
+  ) => ({
+    type:
+      "mrkdwn",
+
+    text:
+      `*${label}*\n${
+        slackSafe(
+          value ||
+          "No indicado",
+          maxLength
+        )
+      }`
+  });
+
+  const title =
+    `🧳 OBJETO PERDIDO · ${lostPropertyCase.case_number}`;
+
+  const blocks = [
+    {
+      type:
+        "header",
+
+      text: {
+        type:
+          "plain_text",
+
+        text:
+          title.slice(
+            0,
+            150
+          ),
+
+        emoji:
+          true
+      }
+    },
+
+    {
+      type:
+        "section",
+
+      fields: [
+        field(
+          "Estado",
+          status
+        ),
+
+        field(
+          "Responsable",
+          responsible
+        ),
+
+        field(
+          "Categoría",
+          category
+        ),
+
+        field(
+          "Objeto",
+          lostPropertyCase
+            .item_description
+        )
+      ]
+    },
+
+    {
+      type:
+        "section",
+
+      text: {
+        type:
+          "mrkdwn",
+
+        text:
+          `*Resumen*\n${
+            slackSafe(
+              lostPropertyCase
+                .summary ||
+              "No disponible",
+              2000
+            )
+          }`
+      }
+    },
+
+    {
+      type:
+        "section",
+
+      fields: [
+        field(
+          "Características",
+          lostPropertyCase
+            .distinguishing_features,
+          1000
+        ),
+
+        field(
+          "Fecha u hora",
+          lostPropertyCase
+            .lost_date_or_time
+        ),
+
+        field(
+          "Visto por última vez",
+          lostPropertyCase
+            .last_seen_location,
+          1000
+        ),
+
+        field(
+          "Unidad",
+          lostPropertyCase
+            .vehicle_unit_mentioned
+        ),
+
+        field(
+          "Conductor",
+          lostPropertyCase
+            .driver_mentioned
+        ),
+
+        field(
+  "Reservación",
+  lostPropertyCase
+    .related_booking_id
+),
+
+field(
+  "Devolución de llamada",
+  callbackRequested
+),
+
+field(
+  "Seguimiento solicitado",
+  lostPropertyCase
+    .requested_follow_up,
+  1000
+)
+      ]
+    },
+
+    {
+      type:
+        "section",
+
+      fields: [
+        field(
+          "Recogida",
+          lostPropertyCase
+            .pickup_location,
+          1000
+        ),
+
+        field(
+          "Destino",
+          lostPropertyCase
+            .destination_location,
+          1000
+        ),
+
+        field(
+          "Cliente",
+          lostPropertyCase
+            .customer_name
+        ),
+
+        field(
+          "Teléfono",
+          customerPhone
+        )
+      ]
+    },
+
+    {
+      type:
+        "context",
+
+      elements: [
+        {
+          type:
+            "mrkdwn",
+
+          text:
+            `*Llamada:* ${
+              slackSafe(
+                lostPropertyCase
+                  .call_id,
+                200
+              )
+            } • El objeto aún no ha sido localizado salvo que el estado indique lo contrario.`
+        }
+      ]
+    }
+  ];
+
+  const buttons = [];
+
+  if (
+    statusValue === "new"
+  ) {
+    buttons.push({
+      type:
+        "button",
+
+      action_id:
+        "lost_property_status_in_progress",
+
+      text: {
+        type:
+          "plain_text",
+
+        text:
+          "Tomar caso",
+
+        emoji:
+          true
+      },
+
+      style:
+        "primary",
+
+      value:
+        lostPropertyCase.id
+    });
+  }
+
+  if (
+    statusValue === "new" ||
+    statusValue ===
+      "in_progress"
+  ) {
+    buttons.push({
+      type:
+        "button",
+
+      action_id:
+        "lost_property_status_driver_contacted",
+
+      text: {
+        type:
+          "plain_text",
+
+        text:
+          "Conductor contactado",
+
+        emoji:
+          true
+      },
+
+      value:
+        lostPropertyCase.id
+    });
+  }
+
+  if (
+    statusValue === "new" ||
+    statusValue ===
+      "in_progress" ||
+    statusValue ===
+      "driver_contacted"
+  ) {
+    buttons.push({
+      type:
+        "button",
+
+      action_id:
+        "lost_property_status_found",
+
+      text: {
+        type:
+          "plain_text",
+
+        text:
+          "Objeto encontrado",
+
+        emoji:
+          true
+      },
+
+      value:
+        lostPropertyCase.id
+    });
+
+    buttons.push({
+      type:
+        "button",
+
+      action_id:
+        "lost_property_status_closed_not_found",
+
+      text: {
+        type:
+          "plain_text",
+
+        text:
+          "Cerrar sin localizar",
+
+        emoji:
+          true
+      },
+
+      value:
+        lostPropertyCase.id
+    });
+  }
+
+  if (
+    statusValue === "found"
+  ) {
+    buttons.push({
+      type:
+        "button",
+
+      action_id:
+        "lost_property_status_returned",
+
+      text: {
+        type:
+          "plain_text",
+
+        text:
+          "Devuelto al cliente",
+
+        emoji:
+          true
+      },
+
+      style:
+        "primary",
+
+      value:
+        lostPropertyCase.id
+    });
+  }
+
+  if (
+    buttons.length > 0
+  ) {
+    blocks.push({
+      type:
+        "actions",
+
+      block_id:
+        "lost_property_status_actions",
+
+      elements:
+        buttons
+    });
+  }
+
+  return {
+    text:
+      `${lostPropertyCase.case_number}: ${
+        lostPropertyCase
+          .item_description ||
+        "Nuevo objeto perdido"
+      }`,
+
+    blocks
+  };
+}
+
+async function markLostPropertySlackSent({
+  lostPropertyCaseId,
+  slackStatus
+}) {
+  const nowIso =
+    new Date()
+      .toISOString();
+
+  const supabase =
+    getSupabaseAdmin();
+
+  const {
+    error
+  } = await supabase
+    .from(
+      "lost_property_cases"
+    )
+    .update({
+      slack_notification_sent:
+        true,
+
+      slack_status:
+        slackStatus,
+
+      updated_at:
+        nowIso
+    })
+    .eq(
+      "id",
+      lostPropertyCaseId
+    );
+
+  if (error) {
+    throw new Error(
+      `Lost property Slack status update failed: ${error.message}`
+    );
+  }
+}
+
+async function sendLostPropertyToSlack({
+  lostProperty,
+  message
+}) {
+  if (
+    !SLACK_COMPLAINT_WEBHOOK_URL
+  ) {
+    throw new Error(
+      "Missing env var: SLACK_COMPLAINT_WEBHOOK_URL"
+    );
+  }
+
+  const {
+    created,
+    record
+  } =
+    await createOrGetLostPropertyCase({
+      lostProperty,
+      message
+    });
+
+  if (
+    !created &&
+    record.slack_notification_sent
+  ) {
+    console.log(
+      "[LOST PROPERTY] duplicate suppressed",
+      {
+        caseNumber:
+          record.case_number,
+
+        callId:
+          record.call_id
+      }
+    );
+
+    return {
+      sent:
+        false,
+
+      deduplicated:
+        true,
+
+      status:
+        record.slack_status ||
+        200,
+
+      caseRecord:
+        record
+    };
+  }
+
+  const payload =
+    buildLostPropertySlackPayload(
+      record
+    );
+
+  const response =
+    await fetch(
+      SLACK_COMPLAINT_WEBHOOK_URL,
+      {
+        method:
+          "POST",
+
+        headers: {
+          "content-type":
+            "application/json"
+        },
+
+        body:
+          JSON.stringify(
+            payload
+          )
+      }
+    );
+
+  const responseText =
+    await response.text();
+
+  if (!response.ok) {
+    throw new Error(
+      `Lost property Slack webhook failed with HTTP ${response.status}: ${responseText.slice(
+        0,
+        200
+      )}`
+    );
+  }
+
+  await markLostPropertySlackSent({
+    lostPropertyCaseId:
+      record.id,
+
+    slackStatus:
+      response.status
+  });
+
+  return {
+    sent:
+      true,
+
+    deduplicated:
+      false,
+
+    status:
+      response.status,
+
+    caseRecord: {
+      ...record,
+
+      slack_notification_sent:
+        true,
+
+      slack_status:
+        response.status
+    }
+  };
+}
+
+async function handleLostPropertySlackInteraction(
+  payload
+) {
+  const action =
+    payload?.actions?.[0];
+
+  const statusByActionId = {
+    lost_property_status_in_progress:
+      "in_progress",
+
+    lost_property_status_driver_contacted:
+      "driver_contacted",
+
+    lost_property_status_found:
+      "found",
+
+    lost_property_status_returned:
+      "returned",
+
+    lost_property_status_closed_not_found:
+      "closed_not_found"
+  };
+
+  const nextStatus =
+    statusByActionId[
+      action?.action_id
+    ];
+
+  if (!nextStatus) {
+    throw new Error(
+      "Unsupported lost property Slack action"
+    );
+  }
+
+  const lostPropertyCaseId =
+    String(
+      action?.value ||
+      ""
+    ).trim();
+
+  if (
+    !isValidComplaintCaseId(
+      lostPropertyCaseId
+    )
+  ) {
+    throw new Error(
+      "Invalid lost property case ID"
+    );
+  }
+
+  const slackUserId =
+    String(
+      payload?.user?.id ||
+      ""
+    )
+      .trim()
+      .slice(
+        0,
+        100
+      );
+
+  const slackUserName =
+    String(
+      payload?.user?.username ||
+      payload?.user?.name ||
+      payload?.user?.id ||
+      "Slack user"
+    )
+      .trim()
+      .slice(
+        0,
+        200
+      );
+
+  if (!slackUserId) {
+    throw new Error(
+      "Missing Slack user ID"
+    );
+  }
+
+  const responseUrl =
+    validateSlackResponseUrl(
+      payload?.response_url
+    );
+
+  const nowIso =
+    new Date()
+      .toISOString();
+
+  const update = {
+    status:
+      nextStatus,
+
+    assigned_to_slack_user_id:
+      slackUserId,
+
+    assigned_to_slack_user_name:
+      slackUserName,
+
+    last_action_by_slack_user_id:
+      slackUserId,
+
+    last_action_by_slack_user_name:
+      slackUserName,
+
+    status_updated_at:
+      nowIso,
+
+    updated_at:
+      nowIso
+  };
+
+  if (
+    nextStatus === "found"
+  ) {
+    update.found_at =
+      nowIso;
+  }
+
+  if (
+    nextStatus === "returned"
+  ) {
+    update.returned_at =
+      nowIso;
+
+    update.closed_at =
+      nowIso;
+  }
+
+  if (
+    nextStatus ===
+    "closed_not_found"
+  ) {
+    update.closed_at =
+      nowIso;
+  }
+
+  const supabase =
+    getSupabaseAdmin();
+
+  const {
+    data,
+    error
+  } = await supabase
+    .from(
+      "lost_property_cases"
+    )
+    .update(update)
+    .eq(
+      "id",
+      lostPropertyCaseId
+    )
+    .select("*")
+    .single();
+
+  if (error) {
+    throw new Error(
+      `Lost property status update failed: ${error.message}`
+    );
+  }
+
+  const updatedPayload =
+    buildLostPropertySlackPayload(
+      data
+    );
+
+  const slackResponse =
+    await fetch(
+      responseUrl,
+      {
+        method:
+          "POST",
+
+        headers: {
+          "content-type":
+            "application/json"
+        },
+
+        body:
+          JSON.stringify({
+            ...updatedPayload,
+
+            replace_original:
+              true
+          })
+      }
+    );
+
+  const responseText =
+    await slackResponse.text();
+
+  if (
+    !slackResponse.ok
+  ) {
+    throw new Error(
+      `Lost property Slack message update failed with HTTP ${slackResponse.status}: ${responseText.slice(
+        0,
+        200
+      )}`
+    );
+  }
+
+  console.log(
+    "[LOST PROPERTY] status updated",
+    {
+      caseNumber:
+        data.case_number,
+
+      status:
+        data.status,
+
+      slackUserId
+    }
+  );
+}
+
+async function handleSlackInteraction(
+  payload
+) {
+  const actionId =
+    String(
+      payload
+        ?.actions?.[0]
+        ?.action_id ||
+      ""
+    );
+
+  if (
+    actionId.startsWith(
+      "lost_property_"
+    )
+  ) {
+    return handleLostPropertySlackInteraction(
+      payload
+    );
+  }
+
+  if (
+    actionId.startsWith(
+      "complaint_"
+    )
+  ) {
+    return handleComplaintSlackInteraction(
+      payload
+    );
+  }
+
+  throw new Error(
+    "Unsupported Slack interaction"
+  );
+}
 /**
  * =========================
  * ENV
@@ -1433,6 +2610,8 @@ const SLACK_SIGNING_SECRET = String(
 
 const COMPLAINT_STRUCTURED_OUTPUT_NAME =
   "Quejas de clientes";
+const LOST_PROPERTY_STRUCTURED_OUTPUT_NAME =
+  "Objetos perdidos";
 const SUPABASE_URL = String(
   process.env.SUPABASE_URL || ""
 ).replace(/\/+$/, "");
@@ -9764,12 +10943,12 @@ app.post(
       .status(200)
       .send();
 
-    void handleComplaintSlackInteraction(
-      payload
-    ).catch(
+    void handleSlackInteraction(
+  payload
+).catch(
       (error) => {
         console.error(
-          "[SLACK COMPLAINT] interaction failed",
+          "[SLACK INTERACTION] failed",
           {
             message:
               String(
@@ -9787,8 +10966,13 @@ app.post(
  * /vapi/end-of-call
  * =========================
  * Receives Vapi end-of-call reports,
- * verifies the HMAC signature and sends
- * detected customer complaints to Slack.
+ * verifies the HMAC signature, and
+ * processes lost property reports or
+ * customer complaints.
+ *
+ * Lost property takes precedence so one
+ * call does not create two operational
+ * cases.
  */
 app.post(
   "/vapi/end-of-call",
@@ -9822,7 +11006,9 @@ app.post(
       return res
         .status(401)
         .json({
-          success: false,
+          success:
+            false,
+
           error:
             "INVALID_WEBHOOK_SIGNATURE"
         });
@@ -9833,7 +11019,8 @@ app.post(
     try {
       /*
        * Verify HMAC before parsing.
-       * HMAC must use the untouched raw body.
+       * HMAC must use the untouched
+       * request body.
        */
       body =
         parseBodyOnce(req);
@@ -9852,7 +11039,9 @@ app.post(
       return res
         .status(400)
         .json({
-          success: false,
+          success:
+            false,
+
           error:
             "INVALID_JSON_BODY"
         });
@@ -9868,8 +11057,12 @@ app.post(
       return res
         .status(200)
         .json({
-          success: true,
-          ignored: true,
+          success:
+            true,
+
+          ignored:
+            true,
+
           reason:
             "UNSUPPORTED_MESSAGE_TYPE"
         });
@@ -9886,6 +11079,137 @@ app.post(
         ?.structuredOutputs ||
       {};
 
+    /**
+     * =========================
+     * LOST PROPERTY
+     * =========================
+     * Process this before complaints.
+     */
+    const lostProperty =
+      getLostPropertyOutput(
+        structuredOutputs
+      );
+
+    if (
+      lostProperty
+        ?.lost_property_detected ===
+      true
+    ) {
+      try {
+        const slackResult =
+          await sendLostPropertyToSlack({
+            lostProperty,
+            message
+          });
+
+        console.log(
+          "[VAPI END OF CALL] Lost property notification processed",
+          {
+            callId:
+              callId || null,
+
+            caseNumber:
+              slackResult
+                .caseRecord
+                ?.case_number ||
+              null,
+
+            itemCategory:
+              lostProperty
+                .item_category ||
+              null,
+
+            callbackRequested:
+              lostProperty
+                .callback_requested ===
+              true,
+
+            slackStatus:
+              slackResult.status,
+
+            sent:
+              slackResult.sent,
+
+            deduplicated:
+              slackResult
+                .deduplicated
+          }
+        );
+
+        return res
+          .status(200)
+          .json({
+            success:
+              true,
+
+            lost_property_detected:
+              true,
+
+            complaint_detected:
+              false,
+
+            case_number:
+              slackResult
+                .caseRecord
+                ?.case_number ||
+              null,
+
+            slack_notification_sent:
+              Boolean(
+                slackResult.sent ||
+                slackResult
+                  .deduplicated
+              ),
+
+            deduplicated:
+              Boolean(
+                slackResult
+                  .deduplicated
+              )
+          });
+      } catch (error) {
+        console.error(
+          "[VAPI END OF CALL] Lost property notification failed",
+          {
+            callId:
+              callId || null,
+
+            message:
+              String(
+                error?.message ||
+                error
+              )
+          }
+        );
+
+        return res
+          .status(502)
+          .json({
+            success:
+              false,
+
+            lost_property_detected:
+              true,
+
+            complaint_detected:
+              false,
+
+            slack_notification_sent:
+              false,
+
+            error:
+              "LOST_PROPERTY_NOTIFICATION_FAILED"
+          });
+      }
+    }
+
+    /**
+     * =========================
+     * CUSTOMER COMPLAINT
+     * =========================
+     * Only reached when no lost property
+     * report was detected.
+     */
     const complaint =
       getComplaintOutput(
         structuredOutputs
@@ -9893,21 +11217,35 @@ app.post(
 
     if (!complaint) {
       console.log(
-        "[VAPI END OF CALL] complaint output not found",
+        "[VAPI END OF CALL] no operational report found",
         {
           callId:
-            callId || null
+            callId || null,
+
+          hasLostPropertyOutput:
+            Boolean(
+              lostProperty
+            ),
+
+          hasComplaintOutput:
+            false
         }
       );
 
       return res
         .status(200)
         .json({
-          success: true,
+          success:
+            true,
+
+          lost_property_detected:
+            false,
+
           complaint_detected:
             false,
+
           reason:
-            "COMPLAINT_OUTPUT_NOT_FOUND"
+            "OPERATIONAL_OUTPUT_NOT_FOUND"
         });
     }
 
@@ -9917,7 +11255,7 @@ app.post(
       true
     ) {
       console.log(
-        "[VAPI END OF CALL] no complaint detected",
+        "[VAPI END OF CALL] no complaint or lost property detected",
         {
           callId:
             callId || null
@@ -9927,7 +11265,12 @@ app.post(
       return res
         .status(200)
         .json({
-          success: true,
+          success:
+            true,
+
+          lost_property_detected:
+            false,
+
           complaint_detected:
             false
         });
@@ -9941,52 +11284,76 @@ app.post(
         });
 
       console.log(
-  "[VAPI END OF CALL] Slack notification processed",
-  {
-    callId:
-      callId || null,
+        "[VAPI END OF CALL] Slack complaint notification processed",
+        {
+          callId:
+            callId || null,
 
-    caseNumber:
-      slackResult
-        .caseRecord
-        ?.case_number ||
-      null,
+          caseNumber:
+            slackResult
+              .caseRecord
+              ?.case_number ||
+            null,
 
-    category:
-      complaint.category ||
-      null,
+          category:
+            complaint.category ||
+            null,
 
-    severity:
-      complaint.severity ||
-      null,
+          severity:
+            complaint.severity ||
+            null,
 
-    slackStatus:
-      slackResult.status,
+          slackStatus:
+            slackResult.status,
 
-    sent:
-      slackResult.sent,
+          sent:
+            slackResult.sent,
 
-    deduplicated:
-      slackResult.deduplicated
-  }
-);
+          deduplicated:
+            slackResult
+              .deduplicated
+        }
+      );
 
       return res
         .status(200)
         .json({
-          success: true,
+          success:
+            true,
+
+          lost_property_detected:
+            false,
+
           complaint_detected:
             true,
+
+          case_number:
+            slackResult
+              .caseRecord
+              ?.case_number ||
+            null,
+
           slack_notification_sent:
-            true
+            Boolean(
+              slackResult.sent ||
+              slackResult
+                .deduplicated
+            ),
+
+          deduplicated:
+            Boolean(
+              slackResult
+                .deduplicated
+            )
         });
     } catch (error) {
       /*
-       * Returning a failure lets the delivery
-       * failure appear in Vapi webhook logs.
+       * Returning HTTP 502 lets the
+       * delivery failure appear in
+       * Vapi webhook logs.
        */
       console.error(
-        "[VAPI END OF CALL] Slack notification failed",
+        "[VAPI END OF CALL] Slack complaint notification failed",
         {
           callId:
             callId || null,
@@ -10002,13 +11369,20 @@ app.post(
       return res
         .status(502)
         .json({
-          success: false,
+          success:
+            false,
+
+          lost_property_detected:
+            false,
+
           complaint_detected:
             true,
+
           slack_notification_sent:
             false,
+
           error:
-            "SLACK_NOTIFICATION_FAILED"
+            "SLACK_COMPLAINT_NOTIFICATION_FAILED"
         });
     }
   }
