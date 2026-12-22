@@ -580,14 +580,14 @@ function buildComplaintSlackPayload(
       ?.assigned_to_slack_user_name ||
     "Sin asignar";
 
-  const customerPhone =
-    complaintCase
-      ?.customer_phone_e164
-      ? maskPhone(
-          complaintCase
-            .customer_phone_e164
-        )
-      : "No disponible";
+ const customerPhone =
+  complaintCase
+    ?.customer_phone_e164
+    ? String(
+        complaintCase
+          .customer_phone_e164
+      ).trim()
+    : "No disponible";
 
   const risk =
     complaintCase
