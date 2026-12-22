@@ -240,29 +240,27 @@ function getComplaintOutput(
   );
 }
 
-async function sendComplaintToSlack({
-  complaint,
-  message
-}) {
-  if (!SLACK_COMPLAINT_WEBHOOK_URL) {
-    throw new Error(
-      "Missing env var: SLACK_COMPLAINT_WEBHOOK_URL"
-    );
-  }
+const COMPLAINT_STATUS_LABELS =
+  Object.freeze({
+    new: "Nueva",
+    in_progress: "En proceso",
+    customer_contacted:
+      "Cliente contactado",
+    resolved: "Resuelta"
+  });
 
-  const severityValue =
-    complaint?.severity ||
-    "not_determined";
-
-  const severityLabels = {
+const COMPLAINT_SEVERITY_LABELS =
+  Object.freeze({
     low: "Baja",
     medium: "Media",
     high: "Alta",
     emergency: "Emergencia",
-    not_determined: "No determinada"
-  };
+    not_determined:
+      "No determinada"
+  });
 
-  const actionLabels = {
+const COMPLAINT_ACTION_LABELS =
+  Object.freeze({
     supervisor_callback:
       "Devolución de llamada del supervisor",
 
@@ -289,174 +287,726 @@ async function sendComplaintToSlack({
 
     other:
       "Otra"
+  });
+
+function nullableComplaintText(
+  value,
+  maxLength = 2000
+) {
+  const text =
+    String(value ?? "")
+      .trim()
+      .slice(0, maxLength);
+
+  return text || null;
+}
+
+function createComplaintCaseNumber() {
+  const datePart =
+    new Intl.DateTimeFormat(
+      "en-CA",
+      {
+        timeZone:
+          "America/New_York",
+
+        year:
+          "numeric",
+
+        month:
+          "2-digit",
+
+        day:
+          "2-digit"
+      }
+    )
+      .format(new Date())
+      .replace(/-/g, "");
+
+  const suffix =
+    randomUUID()
+      .replace(/-/g, "")
+      .slice(0, 6)
+      .toUpperCase();
+
+  return `CMP-${datePart}-${suffix}`;
+}
+
+function getComplaintCustomerPhone(
+  message
+) {
+  const phone =
+    String(
+      message?.customer?.number ||
+      message?.call?.customer?.number ||
+      message?.call?.customer
+        ?.phoneNumber ||
+      ""
+    ).trim();
+
+  return isLikelyE164(phone)
+    ? phone
+    : null;
+}
+
+async function getComplaintCaseByCallId(
+  callId
+) {
+  const supabase =
+    getSupabaseAdmin();
+
+  const {
+    data,
+    error
+  } = await supabase
+    .from("complaint_cases")
+    .select("*")
+    .eq(
+      "call_id",
+      callId
+    )
+    .maybeSingle();
+
+  if (error) {
+    throw new Error(
+      `Complaint lookup failed: ${error.message}`
+    );
+  }
+
+  return data || null;
+}
+
+async function createOrGetComplaintCase({
+  complaint,
+  message
+}) {
+  const callId =
+    String(
+      message?.call?.id || ""
+    ).trim();
+
+  if (!callId) {
+    throw new Error(
+      "Complaint report is missing call ID"
+    );
+  }
+
+  const existing =
+    await getComplaintCaseByCallId(
+      callId
+    );
+
+  if (existing) {
+    return {
+      created: false,
+      record: existing
+    };
+  }
+
+  const nowIso =
+    new Date().toISOString();
+
+  const row = {
+    case_number:
+      createComplaintCaseNumber(),
+
+    call_id:
+      callId,
+
+    status:
+      "new",
+
+    category:
+      nullableComplaintText(
+        complaint?.category,
+        100
+      ),
+
+    severity:
+      nullableComplaintText(
+        complaint?.severity,
+        50
+      ),
+
+    summary:
+      nullableComplaintText(
+        complaint?.summary,
+        3000
+      ),
+
+    customer_name:
+      nullableComplaintText(
+        complaint?.customer_name,
+        200
+      ),
+
+    customer_phone_e164:
+      getComplaintCustomerPhone(
+        message
+      ),
+
+    driver_mentioned:
+      nullableComplaintText(
+        complaint?.driver_mentioned,
+        300
+      ),
+
+    vehicle_unit_mentioned:
+      nullableComplaintText(
+        complaint
+          ?.vehicle_unit_mentioned,
+        200
+      ),
+
+    incident_date_or_time:
+      nullableComplaintText(
+        complaint
+          ?.incident_date_or_time,
+        300
+      ),
+
+    incident_location:
+      nullableComplaintText(
+        complaint?.incident_location,
+        1000
+      ),
+
+    immediate_safety_risk:
+      complaint
+        ?.immediate_safety_risk === true,
+
+    callback_requested:
+      complaint
+        ?.callback_requested === true,
+
+    requested_resolution:
+      nullableComplaintText(
+        complaint
+          ?.requested_resolution,
+        2000
+      ),
+
+    follow_up_action:
+      nullableComplaintText(
+        complaint?.follow_up_action,
+        100
+      ),
+
+    status_updated_at:
+      nowIso,
+
+    updated_at:
+      nowIso
   };
 
-  const category =
-    slackSafe(
-      complaint?.category ||
-      "not_determined",
-      100
-    );
+  const supabase =
+    getSupabaseAdmin();
+
+  const {
+    data,
+    error
+  } = await supabase
+    .from("complaint_cases")
+    .insert(row)
+    .select("*")
+    .single();
+
+  if (!error) {
+    return {
+      created: true,
+      record: data
+    };
+  }
+
+  /*
+   * If Vapi retried simultaneously,
+   * the unique call_id constraint may
+   * already have created the record.
+   */
+  if (
+    String(error.code || "") ===
+    "23505"
+  ) {
+    const duplicate =
+      await getComplaintCaseByCallId(
+        callId
+      );
+
+    if (duplicate) {
+      return {
+        created: false,
+        record: duplicate
+      };
+    }
+  }
+
+  throw new Error(
+    `Complaint insert failed: ${error.message}`
+  );
+}
+
+function buildComplaintSlackPayload(
+  complaintCase
+) {
+  const statusValue =
+    complaintCase?.status ||
+    "new";
+
+  const severityValue =
+    complaintCase?.severity ||
+    "not_determined";
+
+  const status =
+    COMPLAINT_STATUS_LABELS[
+      statusValue
+    ] || statusValue;
 
   const severity =
-    slackSafe(
-      severityLabels[
-        severityValue
-      ] || severityValue,
-      50
-    );
+    COMPLAINT_SEVERITY_LABELS[
+      severityValue
+    ] || severityValue;
 
-  const summary =
-    slackSafe(
-      complaint?.summary ||
-      "No disponible",
-      1500
-    );
-
-  const customerName =
-    slackSafe(
-      complaint?.customer_name ||
-      "No indicado",
-      200
-    );
-
-  const driver =
-    slackSafe(
-      complaint?.driver_mentioned ||
-      "No indicado",
-      200
-    );
-
-  const vehicle =
-    slackSafe(
-      complaint
-        ?.vehicle_unit_mentioned ||
-      "No indicada",
-      200
-    );
-
-  const incidentDateOrTime =
-    slackSafe(
-      complaint
-        ?.incident_date_or_time ||
-      "No indicado",
-      300
-    );
-
-  const incidentLocation =
-    slackSafe(
-      complaint
-        ?.incident_location ||
-      "No indicado",
-      500
-    );
-
-  const requestedResolution =
-    slackSafe(
-      complaint
-        ?.requested_resolution ||
-      "No especificada",
-      1000
-    );
-
-  const followUpActionValue =
-    complaint?.follow_up_action ||
+  const actionValue =
+    complaintCase
+      ?.follow_up_action ||
     "none_specified";
 
   const followUpAction =
-    slackSafe(
-      actionLabels[
-        followUpActionValue
-      ] ||
-      followUpActionValue,
-      500
-    );
+    COMPLAINT_ACTION_LABELS[
+      actionValue
+    ] || actionValue;
 
-  const callbackRequested =
-    complaint?.callback_requested === true
+  const responsible =
+    complaintCase
+      ?.assigned_to_slack_user_name ||
+    "Sin asignar";
+
+  const customerPhone =
+    complaintCase
+      ?.customer_phone_e164
+      ? maskPhone(
+          complaintCase
+            .customer_phone_e164
+        )
+      : "No disponible";
+
+  const risk =
+    complaintCase
+      ?.immediate_safety_risk
+      ? "Sí — atención inmediata"
+      : "No detectado";
+
+  const callback =
+    complaintCase
+      ?.callback_requested
       ? "Sí"
       : "No";
 
-  const immediateSafetyRisk =
-    complaint?.immediate_safety_risk === true
-      ? "Sí — requiere atención inmediata"
-      : "No detectado";
-
-  const callId =
-    slackSafe(
-      message?.call?.id ||
-      "No disponible",
-      200
-    );
-
-  const rawCustomerPhone =
-    message?.customer?.number ||
-    message?.call?.customer?.number ||
-    message?.call?.customer
-      ?.phoneNumber ||
-    "";
-
-  const customerPhone =
-    slackSafe(
-      maskPhone(
-        rawCustomerPhone
-      ) || "No disponible",
-      100
-    );
-
   let title =
-    "📋 *Nueva queja de cliente*";
+    `📋 Queja ${complaintCase.case_number}`;
 
-  if (severityValue === "high") {
+  if (
+    severityValue === "high"
+  ) {
     title =
-      "⚠️ *Queja de prioridad alta*";
+      `⚠️ Queja prioritaria ${complaintCase.case_number}`;
   }
 
   if (
-    severityValue === "emergency" ||
-    complaint
-      ?.immediate_safety_risk === true
+    severityValue ===
+      "emergency" ||
+    complaintCase
+      ?.immediate_safety_risk
   ) {
     title =
-      "🚨 *QUEJA URGENTE — REVISIÓN INMEDIATA*";
+      `🚨 QUEJA URGENTE ${complaintCase.case_number}`;
   }
 
-  const text = [
-    title,
-    "",
-    "*Clasificación*",
-    `• Categoría: ${category}`,
-    `• Prioridad: ${severity}`,
-    `• Riesgo inmediato: ${immediateSafetyRisk}`,
-    "",
-    "*Resumen*",
-    summary,
-    "",
-    "*Personas y unidad*",
-    `• Cliente: ${customerName}`,
-    `• Teléfono: ${customerPhone}`,
-    `• Conductor: ${driver}`,
-    `• Unidad: ${vehicle}`,
-    "",
-    "*Incidente*",
-    `• Fecha u hora indicada: ${incidentDateOrTime}`,
-    `• Lugar indicado: ${incidentLocation}`,
-    "",
-    "*Seguimiento*",
-    `• Resolución solicitada: ${requestedResolution}`,
-    `• Devolución de llamada: ${callbackRequested}`,
-    `• Acción operativa: ${followUpAction}`,
-    "",
-    `*Referencia de llamada:* ${callId}`,
-    "",
-    "_Este reporte resume una alegación del cliente y no constituye una verificación de los hechos._"
-  ].join("\n");
+  const field = (
+    label,
+    value,
+    maxLength = 700
+  ) => ({
+    type:
+      "mrkdwn",
+
+    text:
+      `*${label}*\n${
+        slackSafe(
+          value ||
+          "No indicado",
+          maxLength
+        )
+      }`
+  });
+
+  const blocks = [
+    {
+      type:
+        "header",
+
+      text: {
+        type:
+          "plain_text",
+
+        text:
+          title.slice(
+            0,
+            150
+          ),
+
+        emoji:
+          true
+      }
+    },
+
+    {
+      type:
+        "section",
+
+      fields: [
+        field(
+          "Estado",
+          status
+        ),
+
+        field(
+          "Prioridad",
+          severity
+        ),
+
+        field(
+          "Categoría",
+          complaintCase.category
+        ),
+
+        field(
+          "Responsable",
+          responsible
+        )
+      ]
+    },
+
+    {
+      type:
+        "section",
+
+      text: {
+        type:
+          "mrkdwn",
+
+        text:
+          `*Resumen*\n${
+            slackSafe(
+              complaintCase.summary ||
+              "No disponible",
+              2000
+            )
+          }`
+      }
+    },
+
+    {
+      type:
+        "section",
+
+      fields: [
+        field(
+          "Cliente",
+          complaintCase.customer_name
+        ),
+
+        field(
+          "Teléfono",
+          customerPhone
+        ),
+
+        field(
+          "Conductor",
+          complaintCase.driver_mentioned
+        ),
+
+        field(
+          "Unidad",
+          complaintCase
+            .vehicle_unit_mentioned
+        ),
+
+        field(
+          "Fecha u hora",
+          complaintCase
+            .incident_date_or_time
+        ),
+
+        field(
+          "Lugar",
+          complaintCase
+            .incident_location
+        )
+      ]
+    },
+
+    {
+      type:
+        "section",
+
+      fields: [
+        field(
+          "Riesgo inmediato",
+          risk
+        ),
+
+        field(
+          "Devolución de llamada",
+          callback
+        ),
+
+        field(
+          "Resolución solicitada",
+          complaintCase
+            .requested_resolution,
+          1000
+        ),
+
+        field(
+          "Acción operativa",
+          followUpAction,
+          1000
+        )
+      ]
+    },
+
+    {
+      type:
+        "context",
+
+      elements: [
+        {
+          type:
+            "mrkdwn",
+
+          text:
+            `*Llamada:* ${
+              slackSafe(
+                complaintCase.call_id,
+                200
+              )
+            } • Este reporte resume una alegación y no verifica los hechos.`
+        }
+      ]
+    }
+  ];
+
+  if (
+    statusValue !== "resolved"
+  ) {
+    const buttons = [];
+
+    if (
+      statusValue !==
+      "in_progress"
+    ) {
+      buttons.push({
+        type:
+          "button",
+
+        action_id:
+          "complaint_status_in_progress",
+
+        text: {
+          type:
+            "plain_text",
+
+          text:
+            "Tomar caso",
+
+          emoji:
+            true
+        },
+
+        style:
+          "primary",
+
+        value:
+          complaintCase.id
+      });
+    }
+
+    if (
+      statusValue !==
+      "customer_contacted"
+    ) {
+      buttons.push({
+        type:
+          "button",
+
+        action_id:
+          "complaint_status_customer_contacted",
+
+        text: {
+          type:
+            "plain_text",
+
+          text:
+            "Cliente contactado",
+
+          emoji:
+            true
+        },
+
+        value:
+          complaintCase.id
+      });
+    }
+
+    buttons.push({
+      type:
+        "button",
+
+      action_id:
+        "complaint_status_resolved",
+
+      text: {
+        type:
+          "plain_text",
+
+        text:
+          "Resolver",
+
+        emoji:
+          true
+      },
+
+      value:
+        complaintCase.id
+    });
+
+    blocks.push({
+      type:
+        "actions",
+
+      block_id:
+        "complaint_status_actions",
+
+      elements:
+        buttons
+    });
+  }
+
+  return {
+    text:
+      `${complaintCase.case_number}: ${
+        complaintCase.summary ||
+        "Nueva queja de cliente"
+      }`,
+
+    blocks
+  };
+}
+
+async function markComplaintSlackSent({
+  complaintCaseId,
+  slackStatus
+}) {
+  const nowIso =
+    new Date().toISOString();
+
+  const supabase =
+    getSupabaseAdmin();
+
+  const {
+    error
+  } = await supabase
+    .from("complaint_cases")
+    .update({
+      slack_notification_sent:
+        true,
+
+      slack_status:
+        slackStatus,
+
+      updated_at:
+        nowIso
+    })
+    .eq(
+      "id",
+      complaintCaseId
+    );
+
+  if (error) {
+    throw new Error(
+      `Complaint Slack status update failed: ${error.message}`
+    );
+  }
+}
+
+async function sendComplaintToSlack({
+  complaint,
+  message
+}) {
+  if (
+    !SLACK_COMPLAINT_WEBHOOK_URL
+  ) {
+    throw new Error(
+      "Missing env var: SLACK_COMPLAINT_WEBHOOK_URL"
+    );
+  }
+
+  const {
+    created,
+    record
+  } =
+    await createOrGetComplaintCase({
+      complaint,
+      message
+    });
+
+  /*
+   * Do not send a duplicate Slack
+   * message if Vapi retries a report
+   * that was already delivered.
+   */
+  if (
+    !created &&
+    record.slack_notification_sent
+  ) {
+    console.log(
+      "[COMPLAINT] duplicate suppressed",
+      {
+        caseNumber:
+          record.case_number,
+
+        callId:
+          record.call_id
+      }
+    );
+
+    return {
+      sent:
+        false,
+
+      deduplicated:
+        true,
+
+      status:
+        record.slack_status ||
+        200,
+
+      caseRecord:
+        record
+    };
+  }
+
+  const payload =
+    buildComplaintSlackPayload(
+      record
+    );
 
   const response =
     await fetch(
       SLACK_COMPLAINT_WEBHOOK_URL,
       {
-        method: "POST",
+        method:
+          "POST",
 
         headers: {
           "content-type":
@@ -464,9 +1014,9 @@ async function sendComplaintToSlack({
         },
 
         body:
-          JSON.stringify({
-            text
-          })
+          JSON.stringify(
+            payload
+          )
       }
     );
 
@@ -482,11 +1032,386 @@ async function sendComplaintToSlack({
     );
   }
 
-  return {
-    sent: true,
-    status:
+  await markComplaintSlackSent({
+    complaintCaseId:
+      record.id,
+
+    slackStatus:
       response.status
+  });
+
+  return {
+    sent:
+      true,
+
+    deduplicated:
+      false,
+
+    status:
+      response.status,
+
+    caseRecord: {
+      ...record,
+
+      slack_notification_sent:
+        true,
+
+      slack_status:
+        response.status
+    }
   };
+}
+
+function verifySlackSignature(req) {
+  if (
+    !SLACK_SIGNING_SECRET
+  ) {
+    return {
+      valid:
+        false,
+
+      reason:
+        "server_not_configured"
+    };
+  }
+
+  const timestamp =
+    String(
+      req.header(
+        "x-slack-request-timestamp"
+      ) || ""
+    ).trim();
+
+  const receivedSignature =
+    String(
+      req.header(
+        "x-slack-signature"
+      ) || ""
+    ).trim();
+
+  const rawBody =
+    getRawRequestBody(req);
+
+  const timestampSeconds =
+    Number(timestamp);
+
+  if (
+    !timestamp ||
+    !receivedSignature ||
+    !rawBody ||
+    !Number.isFinite(
+      timestampSeconds
+    )
+  ) {
+    return {
+      valid:
+        false,
+
+      reason:
+        "missing_signature_fields"
+    };
+  }
+
+  const ageMs =
+    Math.abs(
+      Date.now() -
+      timestampSeconds * 1000
+    );
+
+  if (
+    ageMs >
+    5 * 60 * 1000
+  ) {
+    return {
+      valid:
+        false,
+
+      reason:
+        "expired_timestamp"
+    };
+  }
+
+  const baseString =
+    `v0:${timestamp}:${rawBody}`;
+
+  const expectedSignature =
+    `v0=${
+      createHmac(
+        "sha256",
+        SLACK_SIGNING_SECRET
+      )
+        .update(
+          baseString,
+          "utf8"
+        )
+        .digest("hex")
+    }`;
+
+  const expectedBuffer =
+    Buffer.from(
+      expectedSignature,
+      "utf8"
+    );
+
+  const receivedBuffer =
+    Buffer.from(
+      receivedSignature,
+      "utf8"
+    );
+
+  const valid =
+    expectedBuffer.length ===
+      receivedBuffer.length &&
+    timingSafeEqual(
+      expectedBuffer,
+      receivedBuffer
+    );
+
+  return {
+    valid,
+
+    reason:
+      valid
+        ? null
+        : "signature_mismatch"
+  };
+}
+
+function parseSlackInteraction(
+  req
+) {
+  const rawBody =
+    getRawRequestBody(req);
+
+  const parameters =
+    new URLSearchParams(
+      rawBody
+    );
+
+  const payloadText =
+    parameters.get(
+      "payload"
+    );
+
+  if (!payloadText) {
+    throw new Error(
+      "Missing Slack interaction payload"
+    );
+  }
+
+  return JSON.parse(
+    payloadText
+  );
+}
+
+function isValidComplaintCaseId(
+  value
+) {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+    .test(
+      String(value || "")
+    );
+}
+
+function validateSlackResponseUrl(
+  value
+) {
+  const url =
+    new URL(
+      String(value || "")
+    );
+
+  if (
+    url.protocol !== "https:" ||
+    url.hostname !==
+      "hooks.slack.com"
+  ) {
+    throw new Error(
+      "Invalid Slack response URL"
+    );
+  }
+
+  return url.toString();
+}
+
+async function handleComplaintSlackInteraction(
+  payload
+) {
+  const action =
+    payload?.actions?.[0];
+
+  const statusByActionId = {
+    complaint_status_in_progress:
+      "in_progress",
+
+    complaint_status_customer_contacted:
+      "customer_contacted",
+
+    complaint_status_resolved:
+      "resolved"
+  };
+
+  const nextStatus =
+    statusByActionId[
+      action?.action_id
+    ];
+
+  if (!nextStatus) {
+    throw new Error(
+      "Unsupported Slack action"
+    );
+  }
+
+  const complaintCaseId =
+    String(
+      action?.value || ""
+    ).trim();
+
+  if (
+    !isValidComplaintCaseId(
+      complaintCaseId
+    )
+  ) {
+    throw new Error(
+      "Invalid complaint case ID"
+    );
+  }
+
+  const slackUserId =
+    String(
+      payload?.user?.id || ""
+    )
+      .trim()
+      .slice(0, 100);
+
+  const slackUserName =
+    String(
+      payload?.user?.username ||
+      payload?.user?.name ||
+      payload?.user?.id ||
+      "Slack user"
+    )
+      .trim()
+      .slice(0, 200);
+
+  if (!slackUserId) {
+    throw new Error(
+      "Missing Slack user ID"
+    );
+  }
+
+  const responseUrl =
+    validateSlackResponseUrl(
+      payload?.response_url
+    );
+
+  const nowIso =
+    new Date().toISOString();
+
+  const update = {
+    status:
+      nextStatus,
+
+    assigned_to_slack_user_id:
+      slackUserId,
+
+    assigned_to_slack_user_name:
+      slackUserName,
+
+    last_action_by_slack_user_id:
+      slackUserId,
+
+    last_action_by_slack_user_name:
+      slackUserName,
+
+    status_updated_at:
+      nowIso,
+
+    resolved_at:
+      nextStatus ===
+        "resolved"
+        ? nowIso
+        : null,
+
+    updated_at:
+      nowIso
+  };
+
+  const supabase =
+    getSupabaseAdmin();
+
+  const {
+    data,
+    error
+  } = await supabase
+    .from("complaint_cases")
+    .update(update)
+    .eq(
+      "id",
+      complaintCaseId
+    )
+    .select("*")
+    .single();
+
+  if (error) {
+    throw new Error(
+      `Complaint status update failed: ${error.message}`
+    );
+  }
+
+  const updatedPayload =
+    buildComplaintSlackPayload(
+      data
+    );
+
+  const slackResponse =
+    await fetch(
+      responseUrl,
+      {
+        method:
+          "POST",
+
+        headers: {
+          "content-type":
+            "application/json"
+        },
+
+        body:
+          JSON.stringify({
+            ...updatedPayload,
+
+            replace_original:
+              true
+          })
+      }
+    );
+
+  const responseText =
+    await slackResponse.text();
+
+  if (
+    !slackResponse.ok
+  ) {
+    throw new Error(
+      `Slack message update failed with HTTP ${slackResponse.status}: ${responseText.slice(
+        0,
+        200
+      )}`
+    );
+  }
+
+  console.log(
+    "[SLACK COMPLAINT] status updated",
+    {
+      caseNumber:
+        data.case_number,
+
+      status:
+        data.status,
+
+      slackUserId
+    }
+  );
 }
 /**
  * =========================
@@ -500,6 +1425,10 @@ const VAPI_WEBHOOK_SECRET = String(
 
 const SLACK_COMPLAINT_WEBHOOK_URL = String(
   process.env.SLACK_COMPLAINT_WEBHOOK_URL || ""
+).trim();
+
+const SLACK_SIGNING_SECRET = String(
+  process.env.SLACK_SIGNING_SECRET || ""
 ).trim();
 
 const COMPLAINT_STRUCTURED_OUTPUT_NAME =
@@ -2247,6 +3176,7 @@ app.get("/routes-check", (_req, res) => {
   "/list-upcoming-bookings",
   "/cancel-upcoming-bookings",
   "/cancel-booking",
+  "/slack/interactions",
   "/vapi/end-of-call"
 ]
   });
@@ -8751,6 +9681,109 @@ app.post(
 );
 /**
  * =========================
+ * /slack/interactions
+ * =========================
+ * Receives signed Slack button
+ * interactions and updates complaint
+ * status in Supabase.
+ */
+app.post(
+  "/slack/interactions",
+  (req, res) => {
+    const verification =
+      verifySlackSignature(req);
+
+    if (!verification.valid) {
+      console.warn(
+        "[SLACK INTERACTION] rejected",
+        {
+          reason:
+            verification.reason,
+
+          hasTimestamp:
+            Boolean(
+              req.header(
+                "x-slack-request-timestamp"
+              )
+            ),
+
+          hasSignature:
+            Boolean(
+              req.header(
+                "x-slack-signature"
+              )
+            )
+        }
+      );
+
+      return res
+        .status(401)
+        .send("Unauthorized");
+    }
+
+    let payload;
+
+    try {
+      payload =
+        parseSlackInteraction(
+          req
+        );
+    } catch (error) {
+      console.warn(
+        "[SLACK INTERACTION] invalid payload",
+        {
+          message:
+            String(
+              error?.message ||
+              error
+            )
+        }
+      );
+
+      return res
+        .status(400)
+        .send(
+          "Invalid payload"
+        );
+    }
+
+    if (
+      payload?.type !==
+      "block_actions"
+    ) {
+      return res
+        .status(200)
+        .send();
+    }
+
+    /*
+     * Slack requires acknowledgment
+     * within three seconds.
+     */
+    res
+      .status(200)
+      .send();
+
+    void handleComplaintSlackInteraction(
+      payload
+    ).catch(
+      (error) => {
+        console.error(
+          "[SLACK COMPLAINT] interaction failed",
+          {
+            message:
+              String(
+                error?.message ||
+                error
+              )
+          }
+        );
+      }
+    );
+  }
+);
+/**
+ * =========================
  * /vapi/end-of-call
  * =========================
  * Receives Vapi end-of-call reports,
@@ -8908,23 +9941,35 @@ app.post(
         });
 
       console.log(
-        "[VAPI END OF CALL] Slack notification sent",
-        {
-          callId:
-            callId || null,
+  "[VAPI END OF CALL] Slack notification processed",
+  {
+    callId:
+      callId || null,
 
-          category:
-            complaint.category ||
-            null,
+    caseNumber:
+      slackResult
+        .caseRecord
+        ?.case_number ||
+      null,
 
-          severity:
-            complaint.severity ||
-            null,
+    category:
+      complaint.category ||
+      null,
 
-          slackStatus:
-            slackResult.status
-        }
-      );
+    severity:
+      complaint.severity ||
+      null,
+
+    slackStatus:
+      slackResult.status,
+
+    sent:
+      slackResult.sent,
+
+    deduplicated:
+      slackResult.deduplicated
+  }
+);
 
       return res
         .status(200)
