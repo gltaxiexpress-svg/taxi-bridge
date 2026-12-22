@@ -20,6 +20,7 @@ import {
 } from "@supabase/supabase-js";
 
 import {
+  createHmac,
   randomUUID,
   timingSafeEqual
 } from "node:crypto";
@@ -36,13 +37,365 @@ const app = express();
  * We JSON.parse manually in parseBodyOnce().
  */
 app.use(express.text({ type: "*/*", limit: "2mb" }));
+/**
+ * =========================
+ * VAPI WEBHOOK SECURITY
+ * =========================
+ */
 
+function getRawRequestBody(req) {
+  if (typeof req.body === "string") {
+    return req.body;
+  }
+
+  if (Buffer.isBuffer(req.body)) {
+    return req.body.toString("utf8");
+  }
+
+  return "";
+}
+
+function verifyVapiHmac(req) {
+  if (!VAPI_WEBHOOK_SECRET) {
+    console.error(
+      "[VAPI WEBHOOK] Missing VAPI_WEBHOOK_SECRET"
+    );
+
+    return {
+      valid: false,
+      reason: "server_not_configured"
+    };
+  }
+
+  const timestamp = String(
+    req.header("x-timestamp") || ""
+  ).trim();
+
+  const receivedSignature = String(
+    req.header("x-signature") || ""
+  )
+    .trim()
+    .replace(/^sha256=/i, "");
+
+  const rawBody =
+    getRawRequestBody(req);
+
+  if (
+    !timestamp ||
+    !receivedSignature ||
+    !rawBody
+  ) {
+    return {
+      valid: false,
+      reason: "missing_signature_fields"
+    };
+  }
+
+  const timestampMs =
+    Number(timestamp);
+
+  if (!Number.isFinite(timestampMs)) {
+    return {
+      valid: false,
+      reason: "invalid_timestamp"
+    };
+  }
+
+  /*
+   * Reject webhooks older than five minutes
+   * to reduce replay attacks.
+   */
+  const ageMs =
+    Math.abs(
+      Date.now() - timestampMs
+    );
+
+  if (ageMs > 5 * 60 * 1000) {
+    return {
+      valid: false,
+      reason: "expired_timestamp"
+    };
+  }
+
+  /*
+   * Must match the Vapi credential:
+   * algorithm: sha256
+   * encoding: hex
+   * payloadFormat: {timestamp}.{body}
+   */
+  const signedContent =
+    `${timestamp}.${rawBody}`;
+
+  const expectedSignature =
+    createHmac(
+      "sha256",
+      VAPI_WEBHOOK_SECRET
+    )
+      .update(
+        signedContent,
+        "utf8"
+      )
+      .digest("hex");
+
+  const expectedBuffer =
+    Buffer.from(
+      expectedSignature,
+      "utf8"
+    );
+
+  const receivedBuffer =
+    Buffer.from(
+      receivedSignature,
+      "utf8"
+    );
+
+  const valid =
+    expectedBuffer.length ===
+      receivedBuffer.length &&
+    timingSafeEqual(
+      expectedBuffer,
+      receivedBuffer
+    );
+
+  return {
+    valid,
+    reason:
+      valid
+        ? null
+        : "signature_mismatch"
+  };
+}
+
+function parseStructuredOutputResult(result) {
+  if (
+    result &&
+    typeof result === "object" &&
+    !Array.isArray(result)
+  ) {
+    return result;
+  }
+
+  if (typeof result === "string") {
+    try {
+      const parsed =
+        JSON.parse(result);
+
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed)
+      ) {
+        return parsed;
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
+function slackSafe(
+  value,
+  maxLength = 1000
+) {
+  return String(
+    value ?? ""
+  )
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .trim()
+    .slice(
+      0,
+      maxLength
+    );
+}
+
+function getComplaintOutput(
+  structuredOutputs
+) {
+  if (
+    !structuredOutputs ||
+    typeof structuredOutputs !== "object"
+  ) {
+    return null;
+  }
+
+  const matchingOutput =
+    Object.values(
+      structuredOutputs
+    ).find(
+      (output) =>
+        output?.name ===
+        COMPLAINT_STRUCTURED_OUTPUT_NAME
+    );
+
+  if (!matchingOutput) {
+    return null;
+  }
+
+  return parseStructuredOutputResult(
+    matchingOutput.result
+  );
+}
+
+async function sendComplaintToSlack({
+  complaint,
+  message
+}) {
+  if (!SLACK_COMPLAINT_WEBHOOK_URL) {
+    throw new Error(
+      "Missing env var: SLACK_COMPLAINT_WEBHOOK_URL"
+    );
+  }
+
+  const severity =
+    slackSafe(
+      complaint?.severity ||
+      "not_determined",
+      50
+    );
+
+  const category =
+    slackSafe(
+      complaint?.category ||
+      "not_determined",
+      100
+    );
+
+  const summary =
+    slackSafe(
+      complaint?.summary ||
+      "No summary available",
+      1500
+    );
+
+  const driver =
+    slackSafe(
+      complaint?.driver_mentioned ||
+      "Not mentioned",
+      200
+    );
+
+  const vehicle =
+    slackSafe(
+      complaint
+        ?.vehicle_unit_mentioned ||
+      "Not mentioned",
+      200
+    );
+
+  const requestedResolution =
+    slackSafe(
+      complaint
+        ?.requested_resolution ||
+      "Not specified",
+      1000
+    );
+
+  const callId =
+    slackSafe(
+      message?.call?.id ||
+      "Unavailable",
+      200
+    );
+
+  const customerPhone =
+    slackSafe(
+      maskPhone(
+        message?.customer?.number ||
+        ""
+      ) || "Unavailable",
+      100
+    );
+
+  const endedReason =
+    slackSafe(
+      message?.endedReason ||
+      "Unavailable",
+      200
+    );
+
+  let title =
+    "📋 *Nueva queja de cliente*";
+
+  if (severity === "high") {
+    title =
+      "⚠️ *Queja de alta gravedad*";
+  }
+
+  if (severity === "emergency") {
+    title =
+      "🚨 *QUEJA DE EMERGENCIA*";
+  }
+
+  const text = [
+    title,
+    "",
+    `*Categoría:* ${category}`,
+    `*Gravedad:* ${severity}`,
+    `*Resumen:* ${summary}`,
+    `*Conductor:* ${driver}`,
+    `*Unidad:* ${vehicle}`,
+    `*Resolución solicitada:* ${requestedResolution}`,
+    `*Cliente:* ${customerPhone}`,
+    `*Motivo de finalización:* ${endedReason}`,
+    `*Referencia de llamada:* ${callId}`
+  ].join("\n");
+
+  const response =
+    await fetch(
+      SLACK_COMPLAINT_WEBHOOK_URL,
+      {
+        method: "POST",
+
+        headers: {
+          "content-type":
+            "application/json"
+        },
+
+        body:
+          JSON.stringify({
+            text
+          })
+      }
+    );
+
+  const responseText =
+    await response.text();
+
+  if (!response.ok) {
+    throw new Error(
+      `Slack webhook failed with HTTP ${response.status}: ${responseText.slice(
+        0,
+        200
+      )}`
+    );
+  }
+
+  return {
+    sent: true,
+    status:
+      response.status
+  };
+}
 /**
  * =========================
  * ENV
  * =========================
  */
 const PROBE_SECRET = String(process.env.PROBE_SECRET || "");
+const VAPI_WEBHOOK_SECRET = String(
+  process.env.VAPI_WEBHOOK_SECRET || ""
+).trim();
+
+const SLACK_COMPLAINT_WEBHOOK_URL = String(
+  process.env.SLACK_COMPLAINT_WEBHOOK_URL || ""
+).trim();
+
+const COMPLAINT_STRUCTURED_OUTPUT_NAME =
+  "Quejas de clientes";
 const SUPABASE_URL = String(
   process.env.SUPABASE_URL || ""
 ).replace(/\/+$/, "");
@@ -1785,7 +2138,8 @@ app.get("/routes-check", (_req, res) => {
   "/current-eastern-time",
   "/list-upcoming-bookings",
   "/cancel-upcoming-bookings",
-  "/cancel-booking"
+  "/cancel-booking",
+  "/vapi/end-of-call"
 ]
   });
 });
@@ -8285,6 +8639,225 @@ app.post(
       .json({
         assistantId
       });
+  }
+);
+/**
+ * =========================
+ * /vapi/end-of-call
+ * =========================
+ * Receives Vapi end-of-call reports,
+ * verifies the HMAC signature and sends
+ * detected customer complaints to Slack.
+ */
+app.post(
+  "/vapi/end-of-call",
+  async (req, res) => {
+    const verification =
+      verifyVapiHmac(req);
+
+    if (!verification.valid) {
+      console.warn(
+        "[VAPI END OF CALL] rejected",
+        {
+          reason:
+            verification.reason,
+
+          hasTimestamp:
+            Boolean(
+              req.header(
+                "x-timestamp"
+              )
+            ),
+
+          hasSignature:
+            Boolean(
+              req.header(
+                "x-signature"
+              )
+            )
+        }
+      );
+
+      return res
+        .status(401)
+        .json({
+          success: false,
+          error:
+            "INVALID_WEBHOOK_SIGNATURE"
+        });
+    }
+
+    let body;
+
+    try {
+      /*
+       * Verify HMAC before parsing.
+       * HMAC must use the untouched raw body.
+       */
+      body =
+        parseBodyOnce(req);
+    } catch (error) {
+      console.warn(
+        "[VAPI END OF CALL] invalid JSON",
+        {
+          message:
+            String(
+              error?.message ||
+              error
+            )
+        }
+      );
+
+      return res
+        .status(400)
+        .json({
+          success: false,
+          error:
+            "INVALID_JSON_BODY"
+        });
+    }
+
+    const message =
+      body?.message;
+
+    if (
+      message?.type !==
+      "end-of-call-report"
+    ) {
+      return res
+        .status(200)
+        .json({
+          success: true,
+          ignored: true,
+          reason:
+            "UNSUPPORTED_MESSAGE_TYPE"
+        });
+    }
+
+    const callId =
+      String(
+        message?.call?.id ||
+        ""
+      ).trim();
+
+    const structuredOutputs =
+      message?.artifact
+        ?.structuredOutputs ||
+      {};
+
+    const complaint =
+      getComplaintOutput(
+        structuredOutputs
+      );
+
+    if (!complaint) {
+      console.log(
+        "[VAPI END OF CALL] complaint output not found",
+        {
+          callId:
+            callId || null
+        }
+      );
+
+      return res
+        .status(200)
+        .json({
+          success: true,
+          complaint_detected:
+            false,
+          reason:
+            "COMPLAINT_OUTPUT_NOT_FOUND"
+        });
+    }
+
+    if (
+      complaint
+        .complaint_detected !==
+      true
+    ) {
+      console.log(
+        "[VAPI END OF CALL] no complaint detected",
+        {
+          callId:
+            callId || null
+        }
+      );
+
+      return res
+        .status(200)
+        .json({
+          success: true,
+          complaint_detected:
+            false
+        });
+    }
+
+    try {
+      const slackResult =
+        await sendComplaintToSlack({
+          complaint,
+          message
+        });
+
+      console.log(
+        "[VAPI END OF CALL] Slack notification sent",
+        {
+          callId:
+            callId || null,
+
+          category:
+            complaint.category ||
+            null,
+
+          severity:
+            complaint.severity ||
+            null,
+
+          slackStatus:
+            slackResult.status
+        }
+      );
+
+      return res
+        .status(200)
+        .json({
+          success: true,
+          complaint_detected:
+            true,
+          slack_notification_sent:
+            true
+        });
+    } catch (error) {
+      /*
+       * Returning a failure lets the delivery
+       * failure appear in Vapi webhook logs.
+       */
+      console.error(
+        "[VAPI END OF CALL] Slack notification failed",
+        {
+          callId:
+            callId || null,
+
+          message:
+            String(
+              error?.message ||
+              error
+            )
+        }
+      );
+
+      return res
+        .status(502)
+        .json({
+          success: false,
+          complaint_detected:
+            true,
+          slack_notification_sent:
+            false,
+          error:
+            "SLACK_NOTIFICATION_FAILED"
+        });
+    }
   }
 );
 /**
